@@ -47,7 +47,7 @@ import numpy as np
 import torch
 import tifffile
 
-import models
+from model import UNet
 import dataloader
 
 ################################################################################
@@ -139,7 +139,7 @@ def load_model(args,device):
 	args.mean  = mean[:args.bands].to(device)
 	args.stdd  = stdd[:args.bands].to(device)
 
-	net = models.UNet(
+	net = UNet(
 		HP['id'],
 		encoder=HP['encoder'],
 		decoder=HP['decoder'],

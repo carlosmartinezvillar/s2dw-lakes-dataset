@@ -78,15 +78,6 @@ def set_experiments(n=30,seed=476,path='./models/hparams/experiments_1.json'):
 				i += 1
 
 
-def set_seed_experiments(n=20,best=(0,1,2,3),path='./hparams/experiments_2.json'):
-	'''
-	Train the best model configuration for ViT-ViT, CNN-CNN, CNN-ViT, and ViT-CNN
-	over 'n' distinct seeds.
-	'''
-	seeds = list(range(476,476+n,1))
-	pass
-
-
 HPARAMS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),'hparams') # models/hparams, ANY CWD
 
 # (epochs, warmup_epochs) PER TRAINING SET, BATCH 32 AS IN experiments_1 (S2DW: 100, 10 =
@@ -99,9 +90,55 @@ S1F11_EPOCHS = {
 
 ARCH_KEYS = ('encoder','decoder','init_chan','cnn_layers','vit_layers') # ONE ARCHITECTURE OF THE SWEEP
 
+SEEDS = (476,477,478,479,480) # RETRAINING SEEDS OF A SELECTED RUN (476 = THE SWEEPS' OWN SEED)
+
+
+def read_hp_file(name,hp_dir=HPARAMS_DIR):
+	'''Rows of {hp_dir}/{name} (name with or without .json), checked for unique ids.'''
+	name = name if name.endswith('.json') else f"{name}.json"
+	with open(os.path.join(hp_dir,name),'r') as fp:
+		rows = [json.loads(line) for line in fp if line.strip()]
+	assert len({r['id'] for r in rows}) == len(rows), f"duplicate ids in {name}"
+	return rows
+
+
+def set_refined_experiments(arch_id,name='refined',source='experiments_1.json',template=False):
+	'''
+	Arm A': the rows of the S2DW sweep (source) that share the architecture of row arch_id,
+	unchanged (same ids, (lrate, decay) draws, batch, seed, epochs), for train.py on the
+	refined labels. The labels are not a hyperparameter: launch with k8s/train_refined.sh
+	(train.py --labels refined). Pick the best on refined validation.
+	'''
+	by_id = {r['id']: r for r in read_hp_file(source)}
+	assert arch_id in by_id, f"arch_id {arch_id} not in {source}"
+	arch = tuple(by_id[arch_id][k] for k in ARCH_KEYS)
+	rows = [dict(r) for r in by_id.values() if tuple(r[k] for k in ARCH_KEYS) == arch]
+	print(f"[{name}] {dict(zip(ARCH_KEYS,arch))}: {len(rows)} rows")
+	write_hp_file(name,rows,HPARAMS_DIR,template)
+	return rows
+
+
+def set_seed_experiments(source,best_id,name,seeds=SEEDS,template=False):
+	'''
+	Retrain row best_id of {source} (the run selected on its own validation set) once per
+	seed. New ids 0..len(seeds)-1, everything else copied, plus source/source_id to trace
+	the selected run. Runs with the same trainer as the source file:
+		experiments_1_seeds  train.py               (k8s/train.sh)
+		refined_seeds        train.py --labels refined (k8s/train_refined.sh)
+		hand/weak_labeled_seeds  train_s1f11.py     (k8s/train_s1f11.sh)
+	'''
+	by_id = {r['id']: r for r in read_hp_file(source)}
+	assert best_id in by_id, f"best_id {best_id} not in {source}"
+	assert len(set(seeds)) == len(seeds), f"repeated seeds {seeds}"
+	src  = source if source.endswith('.json') else f"{source}.json"
+	rows = [{**by_id[best_id],'id': i,'seed': s,'source': src,'source_id': best_id} for i,s in enumerate(seeds)]
+	print(f"[{name}] {src} id {best_id} x seeds {list(seeds)}")
+	write_hp_file(name,rows,HPARAMS_DIR,template)
+	return rows
+
 
 def set_s1f11_experiments(train_set,name,arch_id,source='experiments_1.json',out_dir=HPARAMS_DIR,
-		mean_stdd=None,init_checkpoint=None):
+		mean_stdd=None,init_checkpoint=None,template=False):
 	'''
 	Copies the rows of the S2DW sweep (source, in hparams/) that share the architecture
 	(ARCH_KEYS) of row arch_id -- the n (lrate, decay) draws of that architecture, 40 in
@@ -121,10 +158,8 @@ def set_s1f11_experiments(train_set,name,arch_id,source='experiments_1.json',out
 	assert train_set in ('hand','weak'), f"train_set must be 'hand' or 'weak', got {train_set}"
 	assert (mean_stdd is None) == (init_checkpoint is None), "mean_stdd and init_checkpoint go together (fine-tuning)"
 	mean_stdd = mean_stdd or train_set
-	with open(os.path.join(HPARAMS_DIR,source),'r') as fp:
-		base = [json.loads(line) for line in fp if line.strip()]
+	base  = read_hp_file(source)
 	by_id = {r['id']: r for r in base}
-	assert len(by_id) == len(base), f"duplicate ids in {source}"
 
 	# ARCHITECTURES TO KEEP
 	arch_ids = [arch_id] if isinstance(arch_id,int) else list(arch_id)
@@ -147,35 +182,36 @@ def set_s1f11_experiments(train_set,name,arch_id,source='experiments_1.json',out
 	for a in sorted(archs):
 		n = sum(tuple(r[k] for k in ARCH_KEYS) == a for r in rows)
 		print(f"[{name}] {dict(zip(ARCH_KEYS,a))}: {n} rows")
-	write_hp_file(name,rows,out_dir)
+	write_hp_file(name,rows,out_dir,template)
 	return rows
 
 
-def set_s2weak_experiments(arch_id,name='experiments_s2weak',source='experiments_1.json'):
+def set_s2weak_experiments(arch_id,name='weak_labeled',source='experiments_1.json',template=False):
 	'''
 	Train UNet models on the 'S2 weakly labeled' data of Sen1Floods11 (arm C: S2Weak +
 	S2IndexLabelWeak, Bolivia removed), from scratch: the architecture of source row
 	arch_id with its (lrate, decay) draws from the S2DW sweep.
 	'''
-	return set_s1f11_experiments('weak',name,arch_id,source)
+	return set_s1f11_experiments('weak',name,arch_id,source,template=template)
 
 
-def set_s2hand_experiments(arch_id,name='experiments_s2hand',source='experiments_1.json'):
+def set_s2hand_experiments(arch_id,name='hand_labeled',source='experiments_1.json',template=False):
 	'''
 	Train UNet models on the hand-labeled training data of Sen1Floods11 (arm B, all
 	252 'train' chips), from scratch: the architecture of source row arch_id with its
 	(lrate, decay) draws from the S2DW sweep. k-chip subsets are trained by a separate
 	loop in train_s1f11.py.
 	'''
-	return set_s1f11_experiments('hand',name,arch_id,source)
+	return set_s1f11_experiments('hand',name,arch_id,source,template=template)
 
 
 PRETRAIN_STATS = { # PRETRAINING DATA -> NORMALIZATION ITS CHECKPOINTS WERE TRAINED WITH
-	's2dw': 's2dw',     # train.py (experiments_1)
-	'weak': 'weak'}     # train_s1f11.py (experiments_s2weak)
+	's2dw':    's2dw',  # train.py (experiments_1)
+	'refined': 's2dw',  # train.py --labels refined (refined): SAME BANDS, SAME STATS
+	'weak':    'weak'}  # train_s1f11.py (weak_labeled)
 
 
-def set_pretrained_experiments(arch_id,pretrain,init_checkpoint,finetune='hand',name=None,source='experiments_1.json'):
+def set_pretrained_experiments(arch_id,pretrain,init_checkpoint,finetune='hand',name=None,source='experiments_1.json',template=False):
 	'''
 	Fine tune on hand-labeled data (or weakly-labeled S2) starting from
 	a previously trained S2DW or S2Weak checkpoint.
@@ -183,6 +219,7 @@ def set_pretrained_experiments(arch_id,pretrain,init_checkpoint,finetune='hand',
 	Pre    -> Fine-tune    -> Test
 	--------------------------------------
 	S2DW   -> Hand-labeled -> Hand-labeled   arm D:          pretrain='s2dw', finetune='hand'
+	S2DW refined -> Hand   -> Hand-labeled   arm D':         pretrain='refined', finetune='hand'
 	S2Weak -> Hand-labeled -> Hand-labeled   C, fine-tuned:  pretrain='weak', finetune='hand'
 	S2DW   -> S2Weak       -> Hand-labeled   (optional)      pretrain='s2dw', finetune='weak'
 
@@ -195,7 +232,8 @@ def set_pretrained_experiments(arch_id,pretrain,init_checkpoint,finetune='hand',
 	init_checkpoint : the pretrained best_{id:03}_e{epoch:02}.pth.tar as the training pod sees
 	                  it (e.g. /model_pvc/experiments_1/best_007_e42.pth.tar). Its id must
 	                  have arch_id's architecture.
-	name            : default experiments_{s2dw|s2weak}_{s2hand|s2weak}.
+	                  For 'refined', the checkpoint of a refined.json run (same ids as experiments_1).
+	name            : default experiments_{s2dw|refined|s2weak}_{s2hand|s2weak}.
 	'''
 	assert pretrain in PRETRAIN_STATS, f"pretrain must be one of {list(PRETRAIN_STATS)}, got {pretrain}"
 	assert finetune in ('hand','weak'), f"finetune must be 'hand' or 'weak', got {finetune}"
@@ -218,20 +256,23 @@ def set_pretrained_experiments(arch_id,pretrain,init_checkpoint,finetune='hand',
 		assert arch(ckpt_id) == arch(arch_id), \
 			f"{init_checkpoint} (id {ckpt_id}) is {arch(ckpt_id)}, arch_id {arch_id} is {arch(arch_id)}"
 
-	short = {'s2dw': 's2dw','hand': 's2hand','weak': 's2weak'}
+	short = {'s2dw': 's2dw','refined': 'refined','hand': 's2hand','weak': 's2weak'}
 	name  = name or f"experiments_{short[pretrain]}_{short[finetune]}"
 	return set_s1f11_experiments(finetune,name,arch_id,source,
-		mean_stdd=PRETRAIN_STATS[pretrain],init_checkpoint=init_checkpoint)
+		mean_stdd=PRETRAIN_STATS[pretrain],init_checkpoint=init_checkpoint,template=template)
 
 
-def write_hp_file(name,rows,hp_dir='./hparams'):
-	# WRITE JSON FILE
-	out_file_path = f"{hp_dir}/{name}.json"		
+def write_hp_file(name,rows,hp_dir=HPARAMS_DIR,template=False):
+	'''
+	One JSON row per run. template=True marks every row "template": true -- written with
+	stand-in ids before the selections exist; train.py and train_s1f11.py refuse such rows.
+	'''
+	out_file_path = f"{hp_dir}/{name}.json"
 	with open(out_file_path,'w') as fp:
 		for line in rows:
-			json.dump(line,fp)
+			json.dump({**line,'template': True} if template else line,fp)
 			fp.write('\n')
-	print(f"Parameter file written to {out_file_path}")
+	print(f"Parameter file written to {out_file_path}" + (" (TEMPLATE)" if template else ""))
 
 
 if __name__ == '__main__':
@@ -241,20 +282,48 @@ if __name__ == '__main__':
 	# COMMENTED OUT): RERUNNING IT OVERWRITES THE BASELINE WITH DIFFERENT (lrate, decay)
 	# set_experiments(n=40,seed=476)
 
-	# SEN1FLOODS11 SWEEPS FOR train_s1f11.py -- THE (lrate, decay) DRAWS OF ONE experiments_1
-	# ARCHITECTURE. SET BEST_ARCH_ID TO THE BEST experiments_1 ID (ON S2DW VALIDATION)
-	BEST_ARCH_ID = None
-	if BEST_ARCH_ID is None:
-		print("Set BEST_ARCH_ID in experiments.py (best experiments_1 id) to write the S2Weak/S2Hand files.")
-	else:
-		set_s2weak_experiments(BEST_ARCH_ID)
-		set_s2hand_experiments(BEST_ARCH_ID)
+	# PIPELINE. EACH FILE NEEDS A SELECTION FROM THE STEP BEFORE. A FILE WHOSE SELECTION IS STILL None
+	# IS WRITTEN AS A TEMPLATE: STAND-IN ID 0 / CHECKPOINT best_000_e00, EVERY ROW "template": true,
+	# WHICH train.py AND train_s1f11.py REFUSE. FILL IN EACH SELECTION AS IT COMES AND RERUN.
+	#
+	#   1. experiments_1        560 runs, DW masks           -> BEST_ARCH_ID (S2DW validation, DW)
+	#      experiments_1_seeds  BEST_ARCH_ID x SEEDS          train.py                   k8s/train.sh
+	#   2. refined              40 draws of BEST_ARCH_ID      train.py --labels refined  k8s/train_refined.sh
+	#                                                         -> BEST_REFINED_ID (refined validation)
+	#      refined_seeds        BEST_REFINED_ID x SEEDS       k8s/train_refined.sh
+	#   3. hand_labeled         40 draws, S1F11 hand train    -> BEST_HAND_ID (S1F11 valid)
+	#      weak_labeled         40 draws, S1F11 weak          -> BEST_WEAK_ID (S1F11 valid)
+	#      hand/weak_labeled_seeds                            train_s1f11.py             k8s/train_s1f11.sh
+	#   4. fine_tune            40 draws, hand, from S2DW_CHECKPOINT     (arm D)
+	#      fine_tune_refined    40 draws, hand, from REFINED_CHECKPOINT  (arm D')
+	#
+	# CHECKPOINTS AS THE TRAINING POD SEES THEM: S2DW = THE BEST experiments_1 RUN, REFINED = THE BEST
+	# refined RUN (train_refined.sh WRITES TO /model_pvc/<run>_refined). BOTH CARRY experiments_1 IDS.
+	BEST_ARCH_ID       = None # e.g. 7
+	BEST_REFINED_ID    = None # a refined.json id (= an experiments_1 id with BEST_ARCH_ID's architecture)
+	BEST_HAND_ID       = None # a hand_labeled.json id
+	BEST_WEAK_ID       = None # a weak_labeled.json id
+	S2DW_CHECKPOINT    = None # e.g. '/model_pvc/experiments_1/best_007_e42.pth.tar'
+	REFINED_CHECKPOINT = None # e.g. '/model_pvc/refined_refined/best_012_e57.pth.tar'
 
-	# # FINE-TUNING SWEEPS -- PRETRAINED CHECKPOINTS AS THE TRAINING POD SEES THEM. S2DW: THE BEST
-	# # experiments_1 RUN (= BEST_ARCH_ID'S BEST EPOCH). S2WEAK: THE BEST experiments_s2weak RUN.
-	# S2DW_CHECKPOINT   = None # e.g. '/model_pvc/experiments_1/best_007_e42.pth.tar'
-	# S2WEAK_CHECKPOINT = None # e.g. '/model_pvc/experiments_s2weak/best_012_e88.pth.tar'
-	# if BEST_ARCH_ID is not None and S2DW_CHECKPOINT is not None:
-	# 	set_pretrained_experiments(BEST_ARCH_ID,'s2dw',S2DW_CHECKPOINT,finetune='hand')   # ARM D
-	# if BEST_ARCH_ID is not None and S2WEAK_CHECKPOINT is not None:
-	# 	set_pretrained_experiments(BEST_ARCH_ID,'weak',S2WEAK_CHECKPOINT,finetune='hand') # C, FINE-TUNED
+	no_arch = BEST_ARCH_ID is None
+	arch    = 0 if no_arch else BEST_ARCH_ID       # STAND-IN ARCHITECTURE: experiments_1 id 0
+	or_id   = lambda v: arch if v is None else v   # STAND-IN BEST RUN: arch's own row
+	or_ckpt = lambda v: f'/model_pvc/template/best_{arch:03}_e00.pth.tar' if v is None else v
+
+	# STEP 1-3: NEED ONLY THE ARCHITECTURE
+	set_seed_experiments('experiments_1',arch,'experiments_1_seeds',template=no_arch)
+	set_refined_experiments(arch,template=no_arch)
+	set_s2hand_experiments(arch,template=no_arch)
+	set_s2weak_experiments(arch,template=no_arch)
+
+	# SEEDS OF EACH SWEEP: NEED ITS OWN BEST RUN
+	set_seed_experiments('refined',or_id(BEST_REFINED_ID),'refined_seeds',template=no_arch or BEST_REFINED_ID is None)
+	set_seed_experiments('hand_labeled',or_id(BEST_HAND_ID),'hand_labeled_seeds',template=no_arch or BEST_HAND_ID is None)
+	set_seed_experiments('weak_labeled',or_id(BEST_WEAK_ID),'weak_labeled_seeds',template=no_arch or BEST_WEAK_ID is None)
+
+	# FINE-TUNING: NEEDS THE PRETRAINED CHECKPOINT
+	set_pretrained_experiments(arch,'s2dw',or_ckpt(S2DW_CHECKPOINT),finetune='hand',name='fine_tune',
+		template=no_arch or S2DW_CHECKPOINT is None)
+	set_pretrained_experiments(arch,'refined',or_ckpt(REFINED_CHECKPOINT),finetune='hand',name='fine_tune_refined',
+		source='refined.json',template=no_arch or REFINED_CHECKPOINT is None)

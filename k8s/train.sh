@@ -54,7 +54,7 @@ done
 
 mkdir -p "$NET_DIR" "$LOG_DIR"
 
-# train.py IMPORTS models.py AND dataloader.py AS SIBLINGS, SO IT RUNS FROM models/
+# train.py IMPORTS model.py AND dataloader.py AS SIBLINGS, SO IT RUNS FROM models/
 cd "$REPO_DIR/models"
 
 # MIRROR STDOUT TO THE PVC IN THE BACKGROUND -- tee writes to local disk only,

@@ -45,7 +45,7 @@ import json
 from functools import wraps
 import math
 
-import models
+from model import UNet,_ENCODERS,_DECODERS
 import dataloader
 
 ####################################################################################################
@@ -288,11 +288,15 @@ def load_hyperparameters(args):
 	HP['init_checkpoint'] = args.init_checkpoint or HP.get('init_checkpoint')
 	HP['warmup_epochs']   = HP.get('warmup_epochs',10)
 
+	# TEMPLATE ROWS (experiments.py, WRITTEN BEFORE THE SELECTION THEY NEED) ARE NOT RUNS
+	assert not HP.get('template'), \
+		f"{args.params} is a template (stand-in ids): set the selections in experiments.py __main__ and rewrite it"
+
 	# CHECK DICT
 	try:
-		# CHECK ENCODER/DECODER STRINGS MATCH models.py
-		assert HP['encoder'] in models._ENCODERS, f"Incorrect encoder {HP['encoder']} in hyperparameters"
-		assert HP['decoder'] in models._DECODERS, f"Incorrect decoder {HP['decoder']} in hyperparameters"
+		# CHECK ENCODER/DECODER STRINGS MATCH model.py
+		assert HP['encoder'] in _ENCODERS, f"Incorrect encoder {HP['encoder']} in hyperparameters"
+		assert HP['decoder'] in _DECODERS, f"Incorrect decoder {HP['decoder']} in hyperparameters"
 
 		# CHECK MODEL SIZE PARAMS -- vit_layers=0 ONLY FOR ALL-CNN MODELS
 		all_cnn = HP['encoder'] == HP['decoder'] == 'cnn'
@@ -556,7 +560,7 @@ if __name__ == "__main__":
 	device = torch.device(f'cuda:{args.device}' if torch.cuda.is_available() else 'cpu')
 
 	#---------- LOAD MODEL ------------------------------------------------------------------------
-	net = models.UNet(
+	net = UNet(
 		HP['id'],
 		encoder=HP['encoder'],
 		decoder=HP['decoder'],

@@ -20,46 +20,6 @@ STDD_S1F11_HAND = torch.tensor([34.4,27.3,26.5,40.6]).view(-1,1,1)
 MEAN_S1F11_WEAK = torch.tensor([174.3,194.7,200.0,180.3]).view(-1,1,1)
 STDD_S1F11_WEAK = torch.tensor([37.0,29.8,28.7,44.0]).view(-1,1,1)
 
-################################################################################
-# FUNCTIONS/HELPERS
-################################################################################
-def build_cached_dataset(chip_dir,cache_dir,split):
-
-	# splits = ("training","validation","testing")
-
-	band_files = sorted(glob.glob(f"{chip_dir}/{split}/*_B0X.tif"))
-	chips = [os.path.basename(i)[0:-8] for i in band_files] # CHIP NAMES ONLY, glob RETURNS FULL PATHS
-	n = len(chips)
-
-	# BUFFER
-	vnir = np.lib.format.open_memmap(f"{cache_dir}/{split}_bands.npy",mode='w+',dtype=np.uint8,shape=(n,4,256,256))
-	mask = np.lib.format.open_memmap(f"{cache_dir}/{split}_masks.npy",mode='w+',dtype=np.uint8,shape=(n,256,256))
-
-	for i,c in enumerate(chips):
-		vnir[i] = tiff.imread(f"{chip_dir}/{split}/{c}_B0X.tif").transpose(2,0,1) # HWC -> CHW
-		mask[i] = tiff.imread(f"{chip_dir}/{split}/{c}_LBL.tif")
-
-	for arr in (vnir,mask):
-		arr.flush()
-
-	print(f"Cached bands written to {cache_dir}/{split}_bands.npy")
-	print(f"Cached labels written to {cache_dir}/{split}_masks.npy")
-
-	with open(f"{cache_dir}/{split}_ids.txt","w") as fp:
-		fp.write('\n'.join(chips))
-
-
-def load_cached_split(cache_dir,split):
-	print(f"Loading cached .npy files in {cache_dir}...")
-	t0_disk_to_ram = time.perf_counter()
-	vnir = np.load(f"{cache_dir}/{split}_bands.npy")
-	mask = np.load(f"{cache_dir}/{split}_masks.npy")
-	t1_disk_to_ram = time.perf_counter()
-	print("Loaded to RAM! -- ",end='')
-	print(f"{t1_disk_to_ram-t0_disk_to_ram:.2f} secs.")
-	return vnir,mask
-
-
 S1F11_IGNORE = 127       # SEN1FLOODS11 MASK VALUE FOR PIXELS TO IGNORE (LAND 0, WATER 255 AS IN S2DW)
 S1F11_IGNORE_INDEX = -1  # CLASS INDEX THE S1F11 GPU TRANSFORMS GIVE THOSE PIXELS (CrossEntropyLoss ignore_index)
 S1F11_RGBN   = [3,2,1,7] # S2Hand/S2Weak BAND INDICES OF B04,B03,B02,B08 -- S2DW ORDER R,G,B,NIR
@@ -74,6 +34,63 @@ S1F11_MEAN_STDD = {       # INPUT NORMALIZATION BY THE DATA A MODEL WAS (PRE)TRA
 	'hand': (MEAN_S1F11_HAND,STDD_S1F11_HAND), # TRAINED FROM SCRATCH ON THE HAND train CACHE (B)
 	'weak': (MEAN_S1F11_WEAK,STDD_S1F11_WEAK)} # TRAINED FROM SCRATCH ON THE WEAK CACHE (C)
 
+################################################################################
+# FUNCTIONS/HELPERS -- S2DW
+################################################################################
+def build_cached_dataset(chip_dir,cache_dir,split,label='LBL'):
+	'''
+	Cache a split of chips as .npy. label: which mask file to cache, 'LBL' (Dynamic
+	World) or 'RLB' (refine_labels.py), both 0 = land, 255 = water. The file names
+	don't say which: give each label set its own cache_dir.
+	'''
+	# splits = ("training","validation","testing")
+	assert label in ('LBL','RLB','LLR'), f"label must be 'LBL', 'RLB' or 'LLR', got {label}"
+
+	band_files = sorted(glob.glob(f"{chip_dir}/{split}/*_B0X.tif"))
+	chips = [os.path.basename(i)[0:-8] for i in band_files] # CHIP NAMES ONLY, glob RETURNS FULL PATHS
+	n = len(chips)
+
+	# BUFFER
+	vnir = np.lib.format.open_memmap(f"{cache_dir}/{split}_bands.npy",mode='w+',dtype=np.uint8,shape=(n,4,256,256))
+	mask = np.lib.format.open_memmap(f"{cache_dir}/{split}_masks.npy",mode='w+',dtype=np.uint8,shape=(n,256,256))
+
+	for i,c in enumerate(chips):
+		vnir[i] = tiff.imread(f"{chip_dir}/{split}/{c}_B0X.tif").transpose(2,0,1) # HWC -> CHW
+		mask[i] = tiff.imread(f"{chip_dir}/{split}/{c}_{label}.tif")
+
+	for arr in (vnir,mask):
+		arr.flush()
+
+	print(f"Cached bands written to {cache_dir}/{split}_bands.npy")
+	print(f"Cached labels (_{label}.tif) written to {cache_dir}/{split}_masks.npy")
+
+	with open(f"{cache_dir}/{split}_ids.txt","w") as fp:
+		fp.write('\n'.join(chips))
+
+
+def load_cached_split(cache_dir,split,labels='masks'):
+	print(f"Loading cached .npy files in {cache_dir}...")
+
+	assert labels in ('masks','refined'), f"Undefined labels string {labels}."
+
+	t0_disk_to_ram = time.perf_counter()
+
+	vnir = np.load(f"{cache_dir}/{split}_bands.npy")
+
+	if labels == 'masks':
+		mask = np.load(f"{cache_dir}/{split}_masks.npy")
+	if labels == 'refined':
+		mask = np.load(f"{cache_dir}/{split}_refined.npy")
+
+	t1_disk_to_ram = time.perf_counter()
+	print("Loaded to RAM! -- ",end='')
+	print(f"{t1_disk_to_ram-t0_disk_to_ram:.2f} secs.")
+	return vnir,mask
+
+
+################################################################################
+# FUNCTIONS/HELPERS -- S1F11
+################################################################################
 def s1f11_chips(root,split,drop_events=('Bolivia',)):
 	'''
 	(chip ids, image path fn, label path fn) of a Sen1Floods11 split under root (the
@@ -189,8 +206,9 @@ def build_cached_s1f11(s1f11_dir,cache_dir,split,dn_offset=1000,tile=256,drop_ev
 	print(f"Cached bands written to {pfx}_bands.npy")
 	print(f"Cached labels written to {pfx}_masks.npy")
 
+
 ################################################################################
-# CLASSES
+# STANDARD TORCH DATASET CLASS -- S2DW
 ################################################################################
 class TrainTransform:
 	'''
@@ -221,7 +239,7 @@ class TrainTransform:
 
 
 class SentinelDataset(torch.utils.data.Dataset):
-	def __init__(self,chip_dir,n_bands=3,n_labels=2,transform=None):
+	def __init__(self,chip_dir,n_bands=4,n_labels=2,transform=None):
 
 		# GET LIST OF CHIPS/STRINGS
 		self.dir        = chip_dir
@@ -310,7 +328,7 @@ class SentinelDataset(torch.utils.data.Dataset):
 
 
 ################################################################################
-# FAST DATASETS (Loaded in RAM & using uint8 only)
+# FAST DATASET S2DW -- Loaded in RAM & using uint8 only, transforms in GPU
 ################################################################################
 class SentinelFastDataset(torch.utils.data.Dataset):
 	def __init__(self,bands_ndarray,masks_ndarray,n_bands=4):
@@ -391,7 +409,7 @@ class GPUValidationTransform(torch.nn.Module):
 
 
 ################################################################################
-# FAST DATASETS Sen1Floods11 (Loaded in RAM & using uint8 only)
+# FAST DATASETS Sen1Floods11 -- Loaded in RAM & using uint8 only, GPU transforms 
 ################################################################################
 class S1F11FastDataset(torch.utils.data.Dataset):
 	def __init__(self,bands_ndarray,masks_ndarray):
@@ -468,9 +486,14 @@ class S1F11GPUTransform(torch.nn.Module):
 		return x,y
 
 
+################################################################################
+# MAIN -- build cached data when called as 'python3 dataloader.py'
+################################################################################
 if __name__ == '__main__':
 	parser = argparse.ArgumentParser()
 	parser.add_argument('--data-dir',help='Directory of S2DW chip dataset (the _sorted dir)')
+	parser.add_argument('--label',default='LBL',choices=['LBL','RLB','LLR'],
+		help='S2DW mask to cache: LBL (Dynamic World, default) or RLB (refine_labels.py). Use a separate --cache-dir per label.')
 	parser.add_argument('--s1f11-dir',help='Sen1Floods11 root (the v1.1 dir or its parent)')
 	parser.add_argument('--s1f11-splits',nargs='+',default=list(S1F11_SPLITS),choices=S1F11_SPLITS,
 		help='Sen1Floods11 splits to cache (default: all)')
@@ -481,7 +504,7 @@ if __name__ == '__main__':
 	os.makedirs(args.cache_dir,exist_ok=True)
 	if args.data_dir:
 		for s in ("training","validation","testing"):
-			build_cached_dataset(args.data_dir.rstrip('/'),args.cache_dir,s)
+			build_cached_dataset(args.data_dir.rstrip('/'),args.cache_dir,s,args.label)
 	if args.s1f11_dir:
 		for s in args.s1f11_splits:
 			build_cached_s1f11(args.s1f11_dir,args.cache_dir,s)

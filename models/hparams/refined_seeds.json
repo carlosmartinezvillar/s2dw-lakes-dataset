@@ -1,0 +1,5 @@
+{"lrate": 9.09e-05, "decay": 0.0014, "batch": 32, "encoder": "cnn", "decoder": "cnn", "init_chan": 32, "cnn_layers": 2, "vit_layers": 0, "id": 0, "seed": 476, "epochs": 100, "template": true, "source": "refined.json", "source_id": 0}
+{"lrate": 9.09e-05, "decay": 0.0014, "batch": 32, "encoder": "cnn", "decoder": "cnn", "init_chan": 32, "cnn_layers": 2, "vit_layers": 0, "id": 1, "seed": 477, "epochs": 100, "template": true, "source": "refined.json", "source_id": 0}
+{"lrate": 9.09e-05, "decay": 0.0014, "batch": 32, "encoder": "cnn", "decoder": "cnn", "init_chan": 32, "cnn_layers": 2, "vit_layers": 0, "id": 2, "seed": 478, "epochs": 100, "template": true, "source": "refined.json", "source_id": 0}
+{"lrate": 9.09e-05, "decay": 0.0014, "batch": 32, "encoder": "cnn", "decoder": "cnn", "init_chan": 32, "cnn_layers": 2, "vit_layers": 0, "id": 3, "seed": 479, "epochs": 100, "template": true, "source": "refined.json", "source_id": 0}
+{"lrate": 9.09e-05, "decay": 0.0014, "batch": 32, "encoder": "cnn", "decoder": "cnn", "init_chan": 32, "cnn_layers": 2, "vit_layers": 0, "id": 4, "seed": 480, "epochs": 100, "template": true, "source": "refined.json", "source_id": 0}

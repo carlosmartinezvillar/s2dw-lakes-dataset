@@ -18,34 +18,46 @@ The refined label is the [rule] on the three masks (w = water, l = land):
 	DW  unmixed  NDWI  ->  label
 	w   w        w         w
 	w   w        l         w
-	w   l        w         l
+	w   l        w         w
 	w   l        l         l
 	l   w        w         w
 	l   w        l         l
 	l   l        w         w
 	l   l        l         l
-i.e. DW water pixels take the unmixed label and DW land pixels take the NDWI label: only the
-unmixing turns water into land (DW's water edge is ~1.4 px too far out), only NDWI turns land
-into water (missed lakes and ponds).
+i.e. where NDWI and the unmixing agree they overrule DW; where they disagree, DW water stays water
+and DW land follows NDWI. Equivalently water = NDWI or (DW and unmixed): only the unmixing and NDWI
+together turn water into land (DW's water edge is ~1.4 px too far out), only NDWI turns land into
+water (missed lakes and ponds). NDWI overruling the unmixing on DW water (wlw -> w) keeps water
+brighter than the ring's water reference (muddy rivers, bright shallows, brine, glint, algae),
+which the unmixing alone calls land; this holds in the strip too, where the band of such water
+along a bright river's banks matches the image (figures/refine_labels_wlw_interior_vs_everywhere.png).
 
 Linear unmixing works on the 8-bit chips because chip.py scales each band linearly (x / p99 * 255),
 which keeps a mixed pixel a weighted average of its pure components. For the same reason NDWI values
 don't transfer across scenes (each band is divided by its own per-scene p99), hence the per-chip c.
 
-Validation (2,707 chips, means over chips): water 48.0% (DW) -> 44.9%; 5.04% of pixels change
-(water -> land 4.11%, land -> water 0.94%); the connectivity check blocks 0.28% of pixels (NDWI land ->
-water); NDWI keeps DW on 55 chips, the unmixing on 36; 300 chips (11.1%) fall outside chip.py's
-25-75% water filter. Tested and not adopted: NDWI references from interior pixels only (0.08% of
+Validation (2,707 chips, means over chips): water 48.0% (DW) -> 45.9%; 4.01% of pixels change
+(water -> land 3.07%, land -> water 0.94%); the connectivity check blocks 0.28% of pixels (NDWI land ->
+water); NDWI keeps DW on 55 chips, the unmixing on 36; 7.7% of chips fall outside chip.py's 25-75%
+water filter. Earlier rules: 2026-12-01, DW water -> unmixed label (water 44.9%, water -> land 4.11%,
+11.1% outside 25-75%; removed bright water, > 5% of the chip on ~1,000 chips, e.g. the muddy river in
+20250108T185751_20250108T185745_T10SEH_R113_27_31); 2026-12-02 (morning), wlw -> w outside the 5 px
+strip only (water 45.4%, water -> land 3.53%, 9.7% outside 25-75%; kept a 1-5 px band of bright water
+along river banks as land). Also tested: NDWI/unmixing agreement with DW on disagreement (loses lakes
+DW missed: llw -> l). Tested and not adopted: NDWI references from interior pixels only (0.08% of
 pixels change), a land quartile instead of the median (shifts c by ~0.04), c from the chip's own NDWI
 (median or Otsu: 3-5x more far land -> water), references cross-derived between the two masks, the
 connectivity check on the unmixed mask (the rule never reads it on DW land), CONN_REACH 0-4 px
 (<= 0.06% of pixels differ), unmixing references other than the 6-15 px ring (overall DW medians, top-quartile
-DW water with all DW land, interior medians: they turn turbid nearshore water and beach-side water to land). Figures: figures/refine_labels_current.png (CONN_REACH 0),
-figures/refine_labels_conn_kernels.png.
+DW water with all DW land, interior medians: they turn turbid nearshore water and beach-side water to land).
+Figures: figures/refine_labels_final.png, figures/refine_labels_conn_kernels.png,
+figures/refine_labels_keep_ndwi_interior.png, figures/refine_labels_wlw_interior_vs_everywhere.png.
 
-All splits (training / validation / testing): water 46.7 -> 42.5% / 48.0 -> 44.9% / 47.0 -> 44.4%; pixels
-changed 6.39 / 5.04 / 5.49%; NDWI keeps DW on 1,379 / 55 / 18 chips, the unmixing on 973 / 36 / 8. Written to
-~/Desktop/chips_256_sorted/{split}/<id>_RLB.tif on 2026-12-01.
+All splits (training / validation / testing, means over chips): water 46.7 -> 44.4% / 48.0 -> 45.9% /
+47.0 -> 46.1%; pixels changed 4.48 / 4.01 / 3.78% (water -> land 3.39 / 3.07 / 2.36%, land -> water
+1.09 / 0.94 / 1.42%); NDWI keeps DW on 1,379 / 55 / 18 chips, the unmixing on 973 / 36 / 8; outside
+25-75% water 6.3 / 7.7 / 2.9% of chips. Written to ~/Desktop/chips_256_sorted/{split}/<id>_RLB.tif on
+2026-12-02 (replacing the earlier labels, no backup).
 
 Output, one per chip: <id>_<suffix>.tif (default RLB), uint8, 0 = land, 255 = water -- the same
 encoding as _LBL.tif, so dataloader.build_cached_dataset(..., label='RLB') caches it like the DW
@@ -187,10 +199,11 @@ def interior_unmixing(img,dw,w,l,strip):
 def rule(dw,unmixed,ndwi):
 	'''
 	Combine the three masks (see the table at the top): water for (DW, unmixed, NDWI) =
-	www, wwl, lww, llw; land otherwise. Same as: DW water -> unmixed, DW land -> NDWI.
+	www, wwl, wlw, lww, llw; land otherwise. NDWI and unmixed agree -> their label; they disagree ->
+	DW water stays water, DW land follows NDWI. Same as: water = NDWI or (DW and unmixed).
 	'''
 	dw,um,nd = dw == WATER,unmixed == WATER,ndwi == WATER
-	water = (dw & um & nd) | (dw & um & ~nd) | (~dw & um & nd) | (~dw & ~um & nd)
+	water = (dw & um & nd) | (dw & um & ~nd) | (dw & ~um & nd) | (~dw & um & nd) | (~dw & ~um & nd)
 	return water.astype(np.uint8)
 
 
@@ -206,10 +219,10 @@ def process_label(img,dw):
 
 	w,l,st = ring_references(img,d_in,d_out)
 	stats.update(st)
+	strip = np.maximum(d_in,d_out) <= R_BAND
 	if w is None:
 		unmixed = dw.copy()
 	else:
-		strip   = np.maximum(d_in,d_out) <= R_BAND
 		unmixed = np.where(strip,strip_unmixing(img,dw,w,l,strip),interior_unmixing(img,dw,w,l,strip))
 
 	out = rule(dw,unmixed,nd)

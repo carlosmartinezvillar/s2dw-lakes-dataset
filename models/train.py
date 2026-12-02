@@ -9,7 +9,7 @@ import json
 from functools import wraps
 import math
 
-import models
+from model import UNet,_ENCODERS,_DECODERS
 import dataloader
 
 ####################################################################################################
@@ -114,6 +114,9 @@ def parse_args():
 		help='GPU id to train in, if different than 0. Useful to select a gpu in a multi-gpu machine.')
 	optional.add_argument('--num-workers',required=False,type=int,default=2,
 		help='Sets num_workers for training and validation dataloaders.')
+	optional.add_argument('--labels',required=False,default='masks',choices=['masks','refined'],
+		help="Labels to train and validate on: 'masks' ({split}_masks.npy, Dynamic World, default) or "
+			"'refined' ({split}_refined.npy, refine_labels.py).")
 
 	# LOAD 
 	args = parser.parse_args()
@@ -248,11 +251,15 @@ def load_hyperparameters(args):
 	# SET DICT FOR CURRENT MODEL
 	HP = {**hp_list_indexed[args.id]}
 
+	# TEMPLATE ROWS (experiments.py, WRITTEN BEFORE THE SELECTION THEY NEED) ARE NOT RUNS
+	assert not HP.get('template'), \
+		f"{args.params} is a template (stand-in ids): set the selections in experiments.py __main__ and rewrite it"
+
 	# CHECK DICT
 	try:
-		# CHECK ENCODER/DECODER STRINGS MATCH models.py
-		assert HP['encoder'] in models._ENCODERS, f"Incorrect encoder {HP['encoder']} in hyperparameters"
-		assert HP['decoder'] in models._DECODERS, f"Incorrect decoder {HP['decoder']} in hyperparameters"
+		# CHECK ENCODER/DECODER STRINGS MATCH model.py
+		assert HP['encoder'] in _ENCODERS, f"Incorrect encoder {HP['encoder']} in hyperparameters"
+		assert HP['decoder'] in _DECODERS, f"Incorrect decoder {HP['decoder']} in hyperparameters"
 
 		# CHECK MODEL SIZE PARAMS -- vit_layers=0 ONLY FOR ALL-CNN MODELS
 		all_cnn = HP['encoder'] == HP['decoder'] == 'cnn'
@@ -473,7 +480,7 @@ if __name__ == "__main__":
 	device = torch.device(f'cuda:{args.device}')
 
 	#---------- LOAD MODEL ------------------------------------------------------------------------
-	net = models.UNet(
+	net = UNet(
 		HP['id'],
 		encoder=HP['encoder'],
 		decoder=HP['decoder'],
@@ -500,8 +507,9 @@ if __name__ == "__main__":
 	va_aug = dataloader.GPUValidationTransform().to(device)
 
 	# Load a contiguous dataset to RAM -- np.ndarray
-	tr_bands_np,tr_masks_np = dataloader.load_cached_split(args.data_dir,split='training')
-	va_bands_np,va_masks_np = dataloader.load_cached_split(args.data_dir,split='validation')
+	print(f"Labels: {args.labels}")
+	tr_bands_np,tr_masks_np = dataloader.load_cached_split(args.data_dir,split='training',labels=args.labels)
+	va_bands_np,va_masks_np = dataloader.load_cached_split(args.data_dir,split='validation',labels=args.labels)
 
 	# Load a contiguous dataset to RAM -- dataset
 	tr_dataset = dataloader.SentinelFastDataset(tr_bands_np,tr_masks_np,n_bands=4)

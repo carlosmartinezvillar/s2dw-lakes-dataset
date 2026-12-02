@@ -3,6 +3,8 @@ Test a train.py / train_s1f11.py checkpoint on a cached test set.
 
 	--test-set s2dw           S2DW testing split    {data-dir}/testing_{bands,masks}.npy
 	                          SentinelFastDataset + GPUValidationTransform
+	                          --labels refined scores against {data-dir}/testing_refined.npy
+	                          (refine_labels.py) instead of the Dynamic World masks
 	--test-set s1f11_hand     Sen1Floods11 hand-labeled 'test' (10 events)   {data-dir}/s1f11_test_*
 	--test-set s1f11_bolivia  Sen1Floods11 hand-labeled 'bolivia' (unseen event)   {data-dir}/s1f11_bolivia_*
 	                          S1F11FastDataset + S1F11GPUValidationTransform (127 -> -1, left out of the metrics)
@@ -13,12 +15,13 @@ model (arm D: train_set 'hand', S2DW-pretrained) keeps the stats of its pretrain
 Checkpoints from train_s1f11.py also store mean_stdd, which must agree.
 
 Metrics are pooled over all labeled pixels of the test set (per-class acc, tpr, ppv, iou),
-written to {log-dir}/test_{id:03}_{test-set}.tsv. Per-chip mean IoU and the water-fraction
+written to {log-dir}/test_{id:03}_{test-set}.tsv ({test-set} = s2dw_refined with --labels refined). Per-chip mean IoU and the water-fraction
 groups are in eval_sen1floods11.py.
 
 Usage (from models/):
 	python3 test.py --data-dir /cache --checkpoint ./nets/best_015_e21.pth.tar --log-dir ./logs \\
 		-p hparams/experiments_1.json --test-set s1f11_bolivia [--gpu 0] [--save-images]
+	python3 test.py ... --test-set s2dw --labels refined
 '''
 import os
 import numpy as np
@@ -31,7 +34,7 @@ from functools import wraps
 from PIL import Image
 import sys
 
-import models
+from model import UNet
 import dataloader
 
 ################################################################################
@@ -81,6 +84,9 @@ def parse_args():
 		help='num_workers of the test dataloader.')
 	optional.add_argument('--save-images',required=False,action='store_true',default=False,
 		help='Save predicted images for a model')
+	optional.add_argument('--labels',required=False,default='masks',choices=['masks','refined'],
+		help="S2DW test labels: 'masks' (testing_masks.npy, Dynamic World, default) or 'refined' "
+			"(testing_refined.npy, refine_labels.py). Only with --test-set s2dw.")
 
 	# LOAD
 	args = parser.parse_args()
@@ -90,6 +96,8 @@ def parse_args():
 	assert os.path.isfile(args.checkpoint), f"No path found for checkpoint dir in {args.checkpoint}"
 	assert os.path.isdir(args.log_dir), f"No path found for log dir {args.log_dir}"
 	assert os.path.isfile(args.params), f"No hyperparameter found in {args.params}"
+	assert args.labels == 'masks' or args.test_set == 's2dw', \
+		f"--labels refined exists only for --test-set s2dw, got --test-set {args.test_set}"
 	if args.gpu != 0:
 		assert args.gpu < torch.cuda.device_count()
 
@@ -378,13 +386,15 @@ if __name__ == '__main__':
 	mean_stdd  = get_mean_stdd(HP,checkpoint_path)
 
 	print(f"Hyperparameters:\n\n{HP}\n")
-	print(f"Test set: {args.test_set} | normalization: {mean_stdd} | device: {CUDA_DEV}")
+	# RESULT FILE TAG: test_{id}_{tag}.tsv / predicted_{id}_{tag}/ -- REFINED LABELS GET THEIR OWN FILES
+	tag = args.test_set if args.labels == 'masks' else f"{args.test_set}_refined"
+	print(f"Test set: {args.test_set} | labels: {args.labels} | normalization: {mean_stdd} | device: {CUDA_DEV}")
 	if args.test_set == 's2dw': # GPUValidationTransform HAS THE S2DW STATS BUILT IN
 		assert mean_stdd == 's2dw', \
 			f"GPUValidationTransform normalizes with the S2DW stats; this model was trained with '{mean_stdd}'"
 
 	# LOAD CHECKPOINT WEIGHTS -- SAME CONSTRUCTION AS train.py / train_s1f11.py
-	net = models.UNet(
+	net = UNet(
 		HP['id'],
 		encoder=HP['encoder'],
 		decoder=HP['decoder'],
@@ -398,7 +408,7 @@ if __name__ == '__main__':
 	net = net.to(CUDA_DEV)
 
 	# DATASET + GPU TRANSFORM
-	bands_np,masks_np = dataloader.load_cached_split(DATA_DIR,split=TEST_CACHE[args.test_set])
+	bands_np,masks_np = dataloader.load_cached_split(DATA_DIR,split=TEST_CACHE[args.test_set],labels=args.labels)
 	if args.test_set == 's2dw':
 		dataset = dataloader.SentinelFastDataset(bands_np,masks_np,n_bands=n_bands)
 		aug     = dataloader.GPUValidationTransform().to(CUDA_DEV)
@@ -418,8 +428,8 @@ if __name__ == '__main__':
 
 	if args.save_images:
 		print("Saving prediction masks")
-		save_prediction_images(net,test_loader,aug,args.test_set,n_classes)
+		save_prediction_images(net,test_loader,aug,tag,n_classes)
 		sys.exit(0)
 
 	# RUN TEST
-	test(net,test_loader,aug,CUDA_DEV,n_classes,args.test_set)
+	test(net,test_loader,aug,CUDA_DEV,n_classes,tag)
