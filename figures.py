@@ -13,6 +13,7 @@ import math
 import argparse
 from datetime import datetime
 from shapely import wkt
+from matplotlib.patches import Patch
 
 # HARD-CODED US STATE POLYGONS SOURCE
 STATE_SHP = "../cb_2024_us_state_500k/cb_2024_us_state_500k.shp"
@@ -696,6 +697,104 @@ def plot_chip_panel(chip_path):
 	print(f"File saved to {out_path}.")
 
 
+def plot_refined_label_examples(chip_dir,split='validation',seed=1,extremes=True,n_median=2,n_random=1,ndwi=False):
+	'''
+	DW labels (_LBL.tif) vs refine_labels.py output (_RLB.tif), both 0/255, for chips
+	of a split. Default (six rows): the two with the most net water -> land change and
+	the one with the most net land -> water change (extremes=True), n_median=2 chips
+	around the median change and n_random=1 random chips. With extremes=False the
+	figure is written as refined_labels_{split}_typical.png.
+	Columns: RGB | false colour (NIR,R,G) | [NDWI] | LBL | RLB | changes (red: DW
+	water -> refined land, blue: DW land -> refined water). chip_dir is the sorted dir.
+	ndwi=True adds NDWI = (G-NIR)/(G+NIR) on the 8-bit chip bands, colored with each
+	chip's own 2-98% range: chip.py divides every band by a different per-scene p99,
+	so NDWI values (and the 0 threshold) don't compare across scenes. The file name
+	then ends in _ndwi.
+	'''
+	split_dir = f"{chip_dir}/{split}"
+	ids = sorted(f[:-len("_RLB.tif")] for f in glob("*_RLB.tif",root_dir=split_dir))
+	assert ids, f"No _RLB.tif in {split_dir} (run refine_labels.py first)"
+
+	# CHANGES PER CHIP
+	rows = []
+	for cid in ids:
+		lbl = (np.asarray(Image.open(f"{split_dir}/{cid}_LBL.tif")) > 0).astype(np.uint8) # 0/1
+		rlb = (np.asarray(Image.open(f"{split_dir}/{cid}_RLB.tif")) > 0).astype(np.uint8)
+		to_land  = ((lbl == 1) & (rlb == 0)).mean()
+		to_water = ((lbl == 0) & (rlb == 1)).mean()
+		rows.append({'chip': cid,'to_land': to_land,'to_water': to_water,'chg': to_land+to_water,'net': to_land-to_water})
+	changed = [r for r in rows if r['chg'] > 0] or rows # CHIPS THAT KEPT DW ENTIRELY ARE NOT INFORMATIVE
+	by_net  = sorted(changed,key=lambda r: r['net'])
+	by_chg  = sorted(changed,key=lambda r: r['chg'])
+	picks   = []
+	if extremes:
+		picks += [(by_net[-1],'most water -> land'),(by_net[-2],'2nd most water -> land'),(by_net[0],'most land -> water')]
+	lo      = max(len(by_chg)//2 - n_median//2,0)
+	picks  += [(r,'around the median change') for r in by_chg[lo:lo+n_median]]
+	taken   = {r['chip'] for r,_ in picks}
+	pool    = [r for r in changed if r['chip'] not in taken]
+	picks  += [(pool[k],'random') for k in np.random.default_rng(seed).choice(len(pool),min(n_random,len(pool)),replace=False)]
+
+	# PER-CHIP 2-98% DISPLAY STRETCH, ALL CHANNELS TOGETHER
+	def stretch(x):
+		x = x.astype(np.float32)
+		lo,hi = np.percentile(x,2),np.percentile(x,98)
+		return np.clip((x-lo)/max(hi-lo,1e-6),0,1)
+
+	# COLORS OF THE CHANGE PANEL
+	c_water,c_land = (0.35,0.35,0.35),(0.08,0.08,0.08)
+	c_to_land,c_to_water = (1.0,0.25,0.2),(0.2,0.75,1.0)
+
+	# PLOT
+	n_col    = 6 if ndwi else 5
+	fig,axes = plt.subplots(len(picks),n_col,figsize=(3*n_col+(0.4 if ndwi else 0),3.1*len(picks)),squeeze=False)
+	for i,(r,why) in enumerate(picks):
+		cid = r['chip']
+		img = np.asarray(Image.open(f"{split_dir}/{cid}_B0X.tif"))     # (H,W,4) R,G,B,NIR
+		lbl = (np.asarray(Image.open(f"{split_dir}/{cid}_LBL.tif")) > 0).astype(np.uint8) # 0/1
+		rlb = (np.asarray(Image.open(f"{split_dir}/{cid}_RLB.tif")) > 0).astype(np.uint8) # 0/1
+		chg = np.zeros(lbl.shape+(3,))
+		chg[lbl == 1] = c_water
+		chg[lbl == 0] = c_land
+		chg[(lbl == 1) & (rlb == 0)] = c_to_land
+		chg[(lbl == 0) & (rlb == 1)] = c_to_water
+		panels = [(stretch(img[...,:3]),"RGB"),(stretch(img[...,[3,0,1]]),"False colour (NIR, R, G)")]
+		if ndwi:
+			g,n = img[...,1].astype(np.float32),img[...,3].astype(np.float32)
+			panels.append(((g-n)/np.maximum(g+n,1),"NDWI (G-NIR)/(G+NIR), per-chip range"))
+		panels += [(lbl,f"LBL (DW)  water {lbl.mean():.1%}"),(rlb,f"RLB (refined)  water {rlb.mean():.1%}"),
+			(chg,f"changed {r['chg']:.1%}  (-> land {r['to_land']:.1%}, -> water {r['to_water']:.1%})")]
+		for j,(p,t) in enumerate(panels):
+			ax = axes[i,j]
+			if t.startswith("NDWI"): # PER-CHIP 2-98% RANGE, BLUE = WATER-LIKE
+				lo,hi = np.percentile(p,2),np.percentile(p,98)
+				im = ax.imshow(p,cmap='RdBu',vmin=lo,vmax=hi,interpolation='nearest')
+				cb = fig.colorbar(im,ax=ax,fraction=0.046,pad=0.02)
+				cb.ax.tick_params(labelsize=6)
+			else:
+				ax.imshow(p,cmap='gray' if p.ndim == 2 else None,vmin=0,vmax=1,interpolation='nearest')
+			ax.set_xticks([])
+			ax.set_yticks([])
+			ax.set_title(t,fontsize=8.5)
+		axes[i,0].set_ylabel(f"{why}\n{cid}",fontsize=6)
+
+	fig.legend(handles=[Patch(color=c_to_land,label='DW water -> refined land'),Patch(color=c_to_water,label='DW land -> refined water'),
+		Patch(color=c_water,label='water (unchanged)'),Patch(color=c_land,label='land (unchanged)')],
+		loc='lower center',ncol=4,fontsize=9,frameon=False)
+	fig.suptitle(f"S2DW {split}: Dynamic World labels (LBL) vs unmixing-refined labels (RLB); masks white = water",fontsize=11)
+	fig.tight_layout(rect=(0,0.15/len(picks),1,1-0.12/len(picks)))
+
+	# SAVE
+	out_path = f"./figures/refined_labels_{split}{'' if extremes else '_typical'}{'_ndwi' if ndwi else ''}.png"
+	fig.savefig(out_path,dpi=150)
+	plt.close(fig)
+
+	# LOG/STDOUT
+	for r,why in picks:
+		print(f"  {why:<24} {r['chip']}  changed {r['chg']:.1%}")
+	print(f"File saved to {out_path}.")
+
+
 ################################################################################
 # BARS & HISTOGRAMS -- CHIPS
 ################################################################################
@@ -1042,6 +1141,10 @@ if __name__ == '__main__':
 	plot_chip_bands(chip_path)
 	plot_chip_label(chip_path)
 	plot_chip_band_histogram(chip_path)
+
+	# DW VS REFINED LABELS (ONLY AFTER refine_labels.py HAS WRITTEN _RLB.tif)
+	if glob("*_RLB.tif",root_dir=f"{args.chip_dir}/validation"):
+		plot_refined_label_examples(args.chip_dir,'validation')
 
 	# DATASET PLOTS
 	plot_chips_per_raster(args.chip_dir)
