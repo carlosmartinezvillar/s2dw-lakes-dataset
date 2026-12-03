@@ -51,11 +51,20 @@ mkdir -p "$MODEL_OUT_DIR" "$LOG_OUT_DIR"
 # A RERUN STARTS FROM A CLEAN STATE: NO STALE MARKERS, NO OLD STDOUT APPENDED TO
 rm -f "$DONE_MARKER" "$FAIL_MARKER" "$STDOUT_LOG_PVC"
 
+# dd WITH 64M BLOCKS, NOT cp: cp READS THE CEPHFS PVC IN 128K BLOCKS (~60 MiB/s MEASURED
+# 2026-12-02); 64M BLOCKS GIVE ~250 MiB/s. ONE FILE AT A TIME: 16 PARALLEL STREAMS FROM ONE POD
+# DROPPED TO ~13 MiB/s, SO MANY PODS COPYING AT ONCE ALSO SLOW EACH OTHER DOWN.
+fetch() {
+  dd if="${CHIPS_PVC}/$1" of="${CACHE_DIR}/$1" bs=64M status=none
+}
+
 echo "Copying dataset files..."
+SECONDS=0
 for split in training validation; do
-  cp "${CHIPS_PVC}/${split}_bands.npy" "$CACHE_DIR/"
-  cp "${CHIPS_PVC}/${split}_refined.npy" "$CACHE_DIR/"
+  fetch "${split}_bands.npy"
+  fetch "${split}_refined.npy"
 done
+echo "Copied in ${SECONDS} s"
 
 mkdir -p "$NET_DIR" "$LOG_DIR"
 
