@@ -137,6 +137,38 @@ def set_seed_experiments(source,best_id,name,seeds=SEEDS,template=False):
 	return rows
 
 
+def set_chosen_seed_experiments(lrate,decay,n_seeds=30,first_seed=476,name='experiments_1_seeds',
+		source='experiments_1.json'):
+	'''
+	Seed runs of the 4 variants chosen from the sweep (hard-coded below; the same as results.EXP1_CHOSEN),
+	all at one common (lrate, decay): n_seeds seeds (first_seed, first_seed+1, ...) per
+	variant. Architecture fields, batch and epochs are copied from the variant's rows in {source}. Ids 0..
+	4*n_seeds-1, variant by variant (ids 0..n_seeds-1 = the first variant). Runs with train.py
+	(k8s/train.sh). The seed-476 runs of {source} are not reused: none of its draws is at this (lrate, decay).
+	'''
+	# CHOSEN VARIANTS (= results.EXP1_CHOSEN): name -> architecture
+	variants = {
+		'cnn-cnn cnn2 vit0': {'encoder': 'cnn','decoder': 'cnn','cnn_layers': 2,'vit_layers': 0},
+		'cnn-vit cnn2 vit2': {'encoder': 'cnn','decoder': 'vit','cnn_layers': 2,'vit_layers': 2},
+		'vit-cnn cnn3 vit1': {'encoder': 'vit','decoder': 'cnn','cnn_layers': 3,'vit_layers': 1},
+		'vit-vit cnn3 vit1': {'encoder': 'vit','decoder': 'vit','cnn_layers': 3,'vit_layers': 1}}
+
+	base = read_hp_file(source)
+	rows = []
+	for v,arch in variants.items():
+		src  = [r for r in base if all(r[k] == arch[k] for k in arch)]
+		assert src, f"no rows of {v} in {source}"
+		for k in ('init_chan','batch','epochs'):
+			assert len({r[k] for r in src}) == 1, f"{v}: several values of {k} in {source}"
+		for seed in range(first_seed,first_seed + n_seeds):
+			rows.append({'lrate': lrate,'decay': decay,'batch': src[0]['batch'],
+				**{k: src[0][k] for k in ARCH_KEYS},
+				'id': len(rows),'seed': seed,'epochs': src[0]['epochs'],'source': source,'variant': v})
+		print(f"[{name}] {v}: ids {len(rows)-n_seeds}-{len(rows)-1}, seeds {first_seed}-{first_seed+n_seeds-1}")
+	write_hp_file(name,rows,HPARAMS_DIR)
+	return rows
+
+
 def set_s1f11_experiments(train_set,name,arch_id,source='experiments_1.json',out_dir=HPARAMS_DIR,
 		mean_stdd=None,init_checkpoint=None,template=False):
 	'''
@@ -287,7 +319,7 @@ if __name__ == '__main__':
 	# WHICH train.py AND train_s1f11.py REFUSE. FILL IN EACH SELECTION AS IT COMES AND RERUN.
 	#
 	#   1. experiments_1        560 runs, DW masks           -> BEST_ARCH_ID (S2DW validation, DW)
-	#      experiments_1_seeds  BEST_ARCH_ID x SEEDS          train.py                   k8s/train.sh
+	#      experiments_1_seeds  EXP1_CHOSEN x 30 seeds, lr 2.5e-4, decay 0.01   train.py   k8s/train.sh
 	#   2. refined              40 draws of BEST_ARCH_ID      train.py --labels refined  k8s/train_refined.sh
 	#                                                         -> BEST_REFINED_ID (refined validation)
 	#      refined_seeds        BEST_REFINED_ID x SEEDS       k8s/train_refined.sh
@@ -311,8 +343,10 @@ if __name__ == '__main__':
 	or_id   = lambda v: arch if v is None else v   # STAND-IN BEST RUN: arch's own row
 	or_ckpt = lambda v: f'/model_pvc/template/best_{arch:03}_e00.pth.tar' if v is None else v
 
-	# STEP 1-3: NEED ONLY THE ARCHITECTURE
-	set_seed_experiments('experiments_1',arch,'experiments_1_seeds',template=no_arch)
+	# SEED RUNS OF THE 4 VARIANTS CHOSEN FROM experiments_1 (results.EXP1_CHOSEN), COMMON lrate/decay
+	set_chosen_seed_experiments(lrate=2.5e-4,decay=0.01,n_seeds=30)
+
+	# STEP 2-3: NEED ONLY THE ARCHITECTURE
 	set_refined_experiments(arch,template=no_arch)
 	set_s2hand_experiments(arch,template=no_arch)
 	set_s2weak_experiments(arch,template=no_arch)

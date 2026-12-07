@@ -1,10 +1,10 @@
 '''
-Gather per-run epoch logs (epochs_<id>.tsv, written by train.py / train_s1f11.py) into one ranked CSV, summarize
-them, and (for a crossed sweep such as experiments_1: every variant x the same lrate/decay draws) test and plot
-the learning-rate response.
+Gathers per-run epoch logs (epochs_<id>.tsv, written by train.py / train_s1f11.py)
+Summarizes nn variant x lrate/decay draws. 
 
-	../.venv/bin/python results.py --log-dir ~/Desktop/s2dw-logs/experiments_1 [--params hparams/experiments_1.json]
-		[--out <csv>] [--lr-candidates 2.4e-4 3.5e-4 4e-4] [--plot-dir ../figures] [--common-lr 3.5e-4]
+Run:
+	python3 results.py --log-dir ~/Desktop/s2dw-logs/experiments_1 [--params hparams/experiments_1.json]
+		[--out <csv>] [--plot-dir ../figures] [--common-lr 3.5e-4]
 
 --params defaults to ./hparams/<log dir name>.json, with a trailing "_refined" dropped (k8s/train_refined.sh
 logs to <run>_refined). Writes <log dir>/results.csv by default. --plot-dir (matplotlib, imported on use)
@@ -25,6 +25,7 @@ import math
 import os
 import re
 import statistics
+from decimal import Decimal
 
 import numpy as np
 from scipy import stats
@@ -33,12 +34,12 @@ MIN_EPOCH = 10   # train.py saves best_* checkpoints only from this epoch on (en
 EMA_ALPHA = 0.3  # smoothed IoU, to spot runs whose best epoch is a lucky spike
 HP_KEYS   = ('id','encoder','decoder','cnn_layers','vit_layers','init_chan','batch','lrate','decay','seed',
 	'train_set','mean_stdd','init_checkpoint')
-LR_CANDIDATES = (2.4e-4,2.8e-4,3.5e-4,4.0e-4)  # common learning rates scored by print_lr_curves (plus the range top)
-CURVE_POINTS  = 300                          # grid on which a fitted curve's peak is searched
-
+LR_CANDIDATES = (2.4e-4,2.8e-4,3.5e-4,4.0e-4) # common learning rates scored by print_lr_curves
+CURVE_POINTS  = 300                           # grid on which a fitted curve's peak is searched
+EXP1_CHOSEN = ['cnn-cnn cnn2 vit0','cnn-vit cnn2 vit2','vit-cnn cnn3 vit1','vit-vit cnn3 vit1']
 
 ####################################################################################################
-# LOGS -> ONE ROW PER RUN
+# FILE I/O, LOGS -> ONE ROW PER RUN, ETC.
 ####################################################################################################
 def read_log(path):
 	'''
@@ -225,40 +226,6 @@ def variants_to_ndarray(grouped):
 ####################################################################################################
 # STATISTICS
 ####################################################################################################
-def paired_t(a,b):
-	'''
-	Paired t-test (scipy.stats.ttest_rel) of two {key: value} dicts over their shared keys: diff = mean(a - b), its
-	standard error, t, two-sided p (df = n - 1), wins = keys where a > b, n = shared keys. NaNs if n < 3.
-	'''
-	keys = [k for k in a if k in b]
-	n    = len(keys)
-	if n < 3:
-		return {'diff': math.nan,'se': math.nan,'t': math.nan,'p': math.nan,'wins': 0,'n': n}
-	x,y  = np.array([a[k] for k in keys]),np.array([b[k] for k in keys])
-	test = stats.ttest_rel(x,y)
-	d    = x - y
-	return {'diff': float(d.mean()),'se': float(stats.sem(d)),'t': float(test.statistic),'p': float(test.pvalue),
-		'wins': int((d > 0).sum()),'n': n}
-
-
-def additive_fit(table):
-	'''
-	Additive model IoU ~ overall mean + variant effect + pair effect on a crossed {variant: {pair: viou1}} table.
-	Returns (overall mean, {variant: mean}, {pair: mean}, noise sd per run = residual sd).
-	'''
-	vals    = [v for row in table.values() for v in row.values()]
-	mu      = statistics.mean(vals)
-	var_mu  = {a: statistics.mean(row.values()) for a,row in table.items()}
-	by_pair = {}
-	for row in table.values():
-		for p,v in row.items():
-			by_pair.setdefault(p,[]).append(v)
-	pair_mu = {p: statistics.mean(v) for p,v in by_pair.items()}
-	resid   = [v - (var_mu[a] + pair_mu[p] - mu) for a,row in table.items() for p,v in row.items()]
-	dof     = len(vals) - len(var_mu) - len(pair_mu) + 1
-	noise   = math.sqrt(sum(e*e for e in resid) / dof) if dof > 0 else math.nan
-	return mu,var_mu,pair_mu,noise
-
 
 ####################################################################################################
 # LEARNING-RATE CURVES (quadratic in log10 lrate)
@@ -269,6 +236,14 @@ def fit_lr_curve(lrates,ious,degree=2):
 	Returns numpy polyfit coefficients (highest power first). Decay is ignored.
 	'''
 	return np.polyfit(np.log10(np.asarray(lrates,dtype=float)),np.asarray(ious,dtype=float),degree)
+
+
+def fit_wd_curve(decays,ious,degree=2):
+	'''
+	Least-squares polynomial (default quadratic) of IoU in x = log10(weight decay).
+	Returns numpy polyfit coefficients (highest power first). Lrate is ignored.
+	'''
+	return np.polyfit(np.log10(np.asarray(decays,dtype=float)),np.asarray(ious,dtype=float),degree)
 
 
 def curve_value(coef,lrate):
@@ -294,12 +269,13 @@ def loss_at_lr(coef,lrate,lr_lo,lr_hi):
 	return curve_peak(coef,lr_lo,lr_hi)[1] - curve_value(coef,lrate)
 
 
-def lr_curves(results,degree=2):
+def lr_curves(vious,lr_wd,names,degree=2):
 	'''
 	Per variant: {'label', 'lrates', 'ious', 'coef', 'peak', 'peak_iou', 'edge'} plus searched range
 	'''
 	
-	vious,lr_wd,names, = variants_to_ndarray(group_by_variant(results))
+	# vious,lr_wd,names, = variants_to_ndarray(group_by_variant(results))
+
 
 	lo = lr_wd[:,0].min()
 	hi = lr_wd[:,0].max()
@@ -370,13 +346,6 @@ def lr_interaction_test(curves):
 ####################################################################################################
 # PRINTED SUMMARIES
 ####################################################################################################
-def summarize(results,lr_candidates=LR_CANDIDATES):
-	print_sorted(results)
-	print_averages(results)
-	print_layer_comparison(results)
-	print_lr_curves(results,lr_candidates)
-
-
 def print_sorted(results):
 
 	#format
@@ -440,24 +409,26 @@ def best_run_t(vious,alpha=0.05):
 	return t,p,stats.t.isf(alpha/n,n-2)
 
 
-def print_averages(results,n_pairs=10,alpha=0.05):
+def print_averages(results,alpha=0.05):
 	'''
-	For a crossed sweep: each architecture's mean over its lrate/decay pairs and each pair's mean over the
-	architectures, each with a paired t-test against the best one: architectures paired over the pairs both ran,
-	pairs paired over the architectures that ran both (diff = best - this, t, two-sided p, wins of the best).
-	Single runs carry noise as large as these effects, so the best single run is mostly the luckiest one.
-	noise sd is what the additive model (overall + architecture + pair) leaves unexplained per run.
+	ARCHITECTURE, mean over lrate/decay pairs
+	t of best run vs the other {n-1}; significant if t > 3.24 (alpha 0.05), Bonferroni over 40, one-sided
+    cnn-vit cnn3 vit2      | min 0.9313 | max 0.9372 | mean 0.9348 | sd 0.0012 | t 2.05
+    vit-vit cnn2 vit2      | min 0.9320 | max 0.9370 | mean 0.9341 | sd 0.0012 | t 2.71
+    vit-cnn cnn3 vit2      | min 0.9317 | max 0.9369 | mean 0.9346 | sd 0.0013 | t 1.91
+    vit-cnn cnn3 vit1      | min 0.9327 | max 0.9364 | mean 0.9348 | sd 0.0009 | t 1.97
+    vit-vit cnn3 vit2      | min 0.9327 | max 0.9364 | mean 0.9345 | sd 0.0011 | t 1.88
+    cnn-vit cnn3 vit1      | min 0.9313 | max 0.9362 | mean 0.9335 | sd 0.0013 | t 2.29
+    vit-cnn cnn2 vit2      | min 0.9312 | max 0.9362 | mean 0.9338 | sd 0.0012 | t 2.06
+    cnn-vit cnn2 vit2      | min 0.9318 | max 0.9361 | mean 0.9344 | sd 0.0011 | t 1.60
+    vit-vit cnn3 vit1      | min 0.9314 | max 0.9361 | mean 0.9343 | sd 0.0010 | t 1.80
+    cnn-vit cnn2 vit1      | min 0.9303 | max 0.9361 | mean 0.9333 | sd 0.0015 | t 1.88
+    vit-cnn cnn2 vit1      | min 0.9299 | max 0.9360 | mean 0.9338 | sd 0.0015 | t 1.52
+    vit-vit cnn2 vit1      | min 0.9313 | max 0.9354 | mean 0.9337 | sd 0.0011 | t 1.73
+    cnn-cnn cnn2 vit0      | min 0.9316 | max 0.9352 | mean 0.9332 | sd 0.0009 | t 2.25
+    cnn-cnn cnn3 vit0      | min 0.9303 | max 0.9350 | mean 0.9327 | sd 0.0011 | t 2.32
 	'''
-
 	vious,lr_wd,names, = variants_to_ndarray(group_by_variant(results))
-
-	# mu,arch_mu,pair_mu,noise = additive_fit(table)
-	# by_pair = {}
-	# for a,row in table.items():
-		# for p,v in row.items():
-			# by_pair.setdefault(p,{})[a] = v
-	# print(f'\nAVERAGES (noise sd per run {noise:.5f}; standard error of a mean of n runs = noise sd / sqrt(n); '
-		  # f'diff/t/p = best minus this, paired):')
 
 	n         = vious.shape[0]
 	mean_arch = vious.mean(axis=0)
@@ -465,6 +436,7 @@ def print_averages(results,n_pairs=10,alpha=0.05):
 	best_arch = vious.max(axis=0)
 	min_arch  = vious.min(axis=0)
 
+	# t value of alpha 0.05
 	t_crit = stats.t.isf(alpha/n,n-2)
 
 	# t of best run against the other n-1 (leave-one-out), df n-2
@@ -472,24 +444,37 @@ def print_averages(results,n_pairs=10,alpha=0.05):
 	others = np.array([np.delete(vious[:,j],i_best[j]) for j in range(vious.shape[1])]).T
 	t_best = (best_arch - others.mean(axis=0)) / (others.std(axis=0,ddof=1) * math.sqrt(1 + 1/(n-1)))
 	
-	print(f'ARCHITECTURE, mean over lrate/decay pairs')
-	print('\tt of best run vs the other {n-1}; significant if '
-		  f't > {t_crit:.2f} (alpha {alpha}), Bonferroni over {n}, one-sided')
+	print(f'\nARCHITECTURE, mean over lrate/decay pairs')
+	print('t of best run vs the other {n-1}')
+	print(f'significant if t > {t_crit:.2f} (alpha {alpha}), Bonferroni n={n}, one-sided')
 
 	for i in range(vious.shape[1]):
-		print(f"    {names[i]:<22} | min {min_arch[i]:.4f} | max {best_arch[i]:.4f}"
+		print(f"{names[i]:<22} | min {min_arch[i]:.4f} | max {best_arch[i]:.4f}"
 			  f" | mean {mean_arch[i]:.4f} | sd {stdd_arch[i]:.4f} | t {t_best[i]:.2f}")
 
 
 def print_layer_comparison(results,alpha=0.05):
 	'''
-	Per encoder-decoder pairing: each layer variant (shown as layers per side) against the pairing's best variant
-	(highest mean), paired t-test over the n lrate/decay draws (the rows of vious, the same draw in every column),
-	so the learning-rate effect cancels. diff = best - variant, t and two-sided p from scipy.stats.ttest_rel,
-	wins = draws where the best is higher. '*' marks the pick: the smallest variant (parameters, else layer count)
-	not significantly worse than the best (t below the two-sided critical t at alpha, df n - 1).
+	Per encoder-decoder pairing. Variation in depth against the pairing's best variant.
+	Paired t-test over the n lrate/decay draws: diff = best - variant.
+
+	enc-dec    | enc cnn | enc vit | dec vit | dec cnn | params |   n |   mean |    diff     t     p b wins
+	  cnn-cnn    |      10 |       - |       - |      10 |  17.1M |  40 | 0.9332 | best
+	             |      15 |       - |       - |      15 |  23.4M |  40 | 0.9327 | +0.0005   2.5 0.018  25/40
+	  cnn-vit    |      15 |       - |       6 |       6 |  22.4M |  40 | 0.9348 | best
+	*            |      10 |       - |       6 |       4 |  19.2M |  40 | 0.9344 | +0.0004   1.8 0.077  24/40
+	             |      15 |       - |       3 |       6 |  18.2M |  40 | 0.9335 | +0.0013   5.9 0.000  32/40
+	             |      10 |       - |       3 |       4 |  15.1M |  40 | 0.9333 | +0.0015   6.4 0.000  35/40
+	  vit-cnn    |       6 |       3 |       - |      15 |  18.2M |  40 | 0.9348 | best
+	*            |       6 |       6 |       - |      15 |  22.4M |  40 | 0.9346 | +0.0002   1.0 0.328  24/40
+	             |       4 |       6 |       - |      10 |  19.2M |  40 | 0.9338 | +0.0009   5.4 0.000  33/40
+	             |       4 |       3 |       - |      10 |  15.1M |  40 | 0.9338 | +0.0009   4.5 0.000  29/40
+	  vit-vit    |       6 |       6 |       6 |       6 |  21.4M |  40 | 0.9345 | best
+	*            |       6 |       3 |       3 |       6 |  13.1M |  40 | 0.9343 | +0.0002   0.8 0.422  23/40
+	*            |       4 |       6 |       6 |       4 |  21.3M |  40 | 0.9341 | +0.0003   1.6 0.109  25/40
+	             |       4 |       3 |       3 |       4 |  13.0M |  40 | 0.9337 | +0.0008   4.2 0.000  29/40	
 	'''
-	vious,lr_wd,names, = variants_to_ndarray(group_by_variant(results))
+	vious,lr_wd,names = variants_to_ndarray(group_by_variant(results))
 	n     = vious.shape[0]
 	means = vious.mean(axis=0)
 	arch  = [parse_arch_name(a) for a in names]
@@ -499,10 +484,13 @@ def print_layer_comparison(results,alpha=0.05):
 
 	# HEADER
 	print(f'\nLAYER VARIANTS PER ENCODER-DECODER PAIRING, mean over lrate/decay pairs')
-	print(f'diff = best - variant, paired t-test over the {n} draws (two-sided p), wins = draws where the best is higher;'
-		  f' * = smallest variant with t < {t_critical:.2f} (alpha {alpha})')
-	print(f"  {'enc-dec':<14} | {'enc conv':>8} | {'enc vit':>7} | {'dec vit':>7} | {'dec conv':>8} "
-		  f"| {'params':>6} | {'n':>3} | {'mean':>6} | {'diff':>7} {'t':>5} {'p':>5} {'wins':>6}")
+	print(f'diff=best-variant, paired t-test over {n} draws (two-sided p)')
+	print(f'*: not significantly worse than best. i.e.: t<{t_critical:.2f} (alpha={alpha})')
+	print(f'wins: draws where best wins over layer variant')
+	print(f"{'enc-dec':<10} | {'enc cnn':>7} | {'enc vit':>7} | {'dec vit':>7} | {'dec cnn':>7}"
+		  f" | {'params':>6} | {'n':>3} | {'mean':>6} | {'diff':>7} {'t':>5} {'p':>5} {'b wins':>6}")
+
+	final_choices = []
 
 	for enc,dec in sorted({(a['encoder'],a['decoder']) for a in arch}):
 
@@ -517,9 +505,11 @@ def print_layer_comparison(results,alpha=0.05):
 		# T-TEST
 		test   = {j: stats.ttest_rel(vious[:,best],vious[:,j]) for j in cols if j != best}
 
-		size   = lambda j: nn_params[j] if nn_params[j] is not None else sum(layers[j])
-		ok     = [j for j in cols if j == best or test[j].statistic < t_critical]
-		pick   = min(ok,key=lambda j: (size(j),-means[j]))
+		# CHOICES: the best and every variant not significantly worse than it
+		ok   = [j for j in cols if j == best or test[j].statistic < t_critical]
+		size = lambda j: nn_params[j] if nn_params[j] is not None else sum(layers[j])
+		pick = min(ok,key=lambda j: (size(j),-means[j]))   # rule: smallest (parameters, else layer count)
+		final_choices += [('^' if j == pick else ' ',names[j],nn_params[j]) for j in ok]
 
 		# PRINT
 		for i,j in enumerate(cols):
@@ -541,42 +531,107 @@ def print_layer_comparison(results,alpha=0.05):
 				p = test[j].pvalue
 				cmp = f"{d_bar:+7.4f} {t:>5.1f} {p:>5.3f} {(diff > 0).sum():>3}/{n:<2}"
 
-			# significant				
-			mark = '*' if j == pick else ' '
+			# not significant (as good as best)
+			mark = '*' if j != best and test[j].statistic < t_critical else ' '
 
 			# Print row
-			print(f"{mark} {name:<14} | {ec:>8} | {ev or '-':>7} | {dv or '-':>7} | {dc or '-':>8} "
+			print(f"{mark} {name:<10} | {ec:>7} | {ev or '-':>7} | {dv or '-':>7} | {dc or '-':>7} "
 				  f"| {p_str:>6} | {n:>3} | {means[j]:.4f} | {cmp}")
 
 
-def print_lr_curves(results,lr_candidates=LR_CANDIDATES):
+	print('\nfinal choices (best and *; ^ = smallest of them per pairing):')
+	for mark,a,size in final_choices:
+		print(f"{mark} {a:<18} | {f'{size:.1f}M' if size is not None else '-':>6}")
+
+	return [a for _,a,_ in final_choices]
+
+
+def print_iou_difference(results,variants=EXP1_CHOSEN,step=0.5,n_steps=3):
 	'''
-	Per variant: the quadratic fit's peak within the searched range ('edge' = still rising at a range end) and the
-	expected loss (loss_at_lr) at each candidate common lrate and at the top of the range; then the worst-case and
-	mean loss per candidate, and the F-test of whether the curve differs by variant. The losses depend on the
-	quadratic shape; at 'edge' variants the true optimum lies outside the range, so their losses are lower bounds.
+	Per variant: the peak of its quadratic in log10 lrate within the searched range (edge = still rising at a range
+	end), the lrate and weight decay of its best single run, and the expected loss (loss_at_lr: fitted IoU at the peak minus fitted IoU
+	at that lrate) at 2*n_steps+1 lrates. Center column = the exact peak; the others are round numbers on a linear
+	grid of step in the peak's leading digit (step 0.5, peak 3.16e-4: 1.5, 2.0, 2.5 | 3.16 | 3.5, 4.0, 4.5 e-4),
+	k steps from the grid point nearest the peak (3.0e-4, replaced by the peak itself). '-' = lrate outside the
+	searched range (no runs there) or <= 0. The lrates differ per variant, so each row has its own lrate header.
 	'''
-	curves,rng = lr_curves(results)
-	if curves is None:
-		return
-	lo,hi = rng
-	cands = sorted(set(list(lr_candidates) + [hi]))
-	F,d1,d2,p,shared_peak = lr_interaction_test(curves)
-	print(f'\nLEARNING-RATE CURVES (quadratic in log10 lrate per variant, searched range {lo:.2e}-{hi:.2e}):')
-	print(f'  curve differs by variant? F {F:.2f} df ({d1},{d2}) p {p:.4f} | shared-shape peak {shared_peak:.2e}')
-	print(f"  {'variant':<32} | {'peak':>17} | loss at: " + ' '.join(f'{c:>8.2e}' for c in cands))
-	losses = {c: [] for c in cands}
-	for a in sorted(curves,key=lambda a: curves[a]['label']):
-		c = curves[a]
-		pk = f"{c['peak']:.2e}" + (' (edge)' if c['edge'] else '')
-		row = []
-		for cand in cands:
-			l = max(0.0,loss_at_lr(c['coef'],cand,lo,hi))
-			losses[cand].append(l)
-			row.append(f'{l:>8.4f}')
-		print(f"  {c['label']:<32} | {pk:>17} |          " + ' '.join(row))
-	print(f"  {'worst case':<32} | {'':>17} |          " + ' '.join(f'{max(losses[c]):>8.4f}' for c in cands))
-	print(f"  {'mean':<32} | {'':>17} |          " + ' '.join(f'{statistics.mean(losses[c]):>8.4f}' for c in cands))
+	# TO NDARRAY
+	vious,lr_wd,names = variants_to_ndarray(group_by_variant(results))
+
+	# FIT CURVES
+	curves,(lo,hi) = lr_curves(vious,lr_wd,names)
+
+	# GET SOME STEPS
+	offsets = np.arange(-n_steps,n_steps+1)         # steps from the center, 0 in the center
+
+	# HEADER
+	print(f'\nIoU LOSS AROUND EACH VARIANT\'S PEAK LR.')
+	print('Quadratic fit IoU ~ a*log10(lrate)^2 + b*log10(lrate) + c per variant.')
+	print('loss = fitted IoU at peak minus IoU at lrate; best / best wd = lrate / weight decay of the best single run.')
+	print(f"peak in the center, other columns in steps of {step} in the peak's leading digit (e.g. 0.5e-4); "
+		  f"edge = peak at the range end; '-' = outside the range")
+	print(f"{'variant':<18} | {'peak':>15} | {'best':>8} | {'best wd':>8} | loss at lrate")
+
+	for a in variants:
+		c    = curves[a]
+		best,best_wd = lr_wd[np.argmax(vious[:,names.index(a)])]
+
+		# ROUNDING: grid point nearest the peak, in steps of step x 10^(peak's exponent) (3.16e-4 -> 3.0e-4)
+		unit   = step * 10**math.floor(math.log10(c['peak']))   # e.g. 0.5e-4
+		center = round(c['peak'] / unit)                          # grid index nearest the peak
+		lrs    = np.array([float(f'{(center + k) * unit:.2e}') for k in offsets])
+		lrs[n_steps] = c['peak']                                 # center: the exact peak
+
+		pk    = f"{c['peak']:.2e}" + (' (edge)' if c['edge'] else '')
+		cells = [f'{max(0.0,loss_at_lr(c["coef"],lr,lo,hi)):>8.4f}' if lo <= lr <= hi else f"{'-':>8}" for lr in lrs]
+		print(f"{'':<18} | {'':>15} | {'':>8} | {'':>8} | " + ' '.join(f'{lr:>8.2e}' if lr > 0 else f"{'-':>8}" for lr in lrs))
+		print(f"{a:<18} | {pk:>15} | {best:>8.2e} | {best_wd:>8.4f} | " + ' '.join(cells))
+
+
+def calculate_run_run_noise(results,variants=EXP1_CHOSEN):
+	'''
+	Run-to-run noise per variant: the residual sd of its runs around a quadratic fitted to one hyperparameter,
+	sd = sqrt(sum(residual^2) / (n - 3)) (3 fitted coefficients). lr noise: quadratic in log10 lrate (fit_lr_curve);
+	wd noise: quadratic in log10 weight decay (fit_wd_curve). Each fit ignores the other hyperparameter, so its
+	effect stays in that column's noise. All runs share one seed: this is not seed-to-seed noise.
+	Returns ({variant: lr noise}, {variant: wd noise}).
+	'''
+	# TO NDARRAY
+	vious,lr_wd,names = variants_to_ndarray(group_by_variant(results))
+	n = vious.shape[0]
+
+	# LEARNING RATE
+	lr_noise = {}
+	for a in variants:
+		ious  = vious[:,names.index(a)]
+		coef  = fit_lr_curve(lr_wd[:,0],ious)
+		resid = ious - np.polyval(coef,np.log10(lr_wd[:,0]))
+		lr_noise[a] = math.sqrt((resid @ resid) / (n - len(coef)))
+
+	# WEIGHT DECAY
+	wd_noise = {}
+	for a in variants:
+		ious  = vious[:,names.index(a)]
+		coef  = fit_wd_curve(lr_wd[:,1],ious)
+		resid = ious - np.polyval(coef,np.log10(lr_wd[:,1]))
+		wd_noise[a] = math.sqrt((resid @ resid) / (n - len(coef)))
+
+	# PRINT
+	print(f'\nRUN-TO-RUN NOISE: residual sd of the {n} runs around a quadratic in log10 of one hyperparameter')
+	print(f"{'variant':<18} | {'lr noise':>8} | {'wd noise':>8}")
+	for a in variants:
+		print(f"{a:<18} | {lr_noise[a]:>8.5f} | {wd_noise[a]:>8.5f}")
+
+	return lr_noise,wd_noise
+
+
+def summarize(results):
+	print_sorted(results)
+	print_averages(results)
+	choices = print_layer_comparison(results)
+	print_iou_difference(results,variants=EXP1_CHOSEN)
+	calculate_run_run_noise(results,variants=EXP1_CHOSEN)
+	return choices
 
 
 ####################################################################################################
@@ -610,29 +665,26 @@ def plot_iou_grid(results,out,title='',sort_by='lrate'):
 	'''
 	Heatmap of validation IoU: rows = variants, columns = the lrate/decay draws sorted by sort_by ('lrate' or
 	'decay'), labeled with that value. Orange outline =
-	best run per variant; strip below = each draw's mean over the variants that ran it, black frame = the draw
-	with the highest such mean; right = each variant's mean and best; x = missing run.
+	best run per variant; strip below = each draw's mean over the variants that ran it; right = each variant's
+	mean and best; x = missing run.
 	'''
-	table,rep = crossed_table(results)
-	if table is None:
-		print('plot_iou_grid: not a crossed sweep, skipped')
-		return
+	vious,lr_wd,names = variants_to_ndarray(group_by_variant(results))
 	plt = _pyplot()
 	from matplotlib.colors import LinearSegmentedColormap
 	from matplotlib.patches import Rectangle
 
-	variants = _variant_order(rep)
+	variants = _variant_order(names)
 	k        = {'lrate': 0,'decay': 1}[sort_by]
 	name     = {'lrate': 'learning rate','decay': 'weight decay'}[sort_by]
 	other    = {'lrate': 'decay','decay': 'learning rate'}[sort_by]
-	pairs    = sorted({p for row in table.values() for p in row},key=lambda p: (float(p[k]),float(p[1-k])))
-	M = np.full((len(variants),len(pairs)),np.nan)
-	for i,a in enumerate(variants):
-		for j,p in enumerate(pairs):
-			M[i,j] = table[a].get(p,np.nan)
+
+	# M = variants (rows, grouped by pairing) x draws (columns, sorted by sort_by, then by the other value)
+	order = np.lexsort((lr_wd[:,1-k],lr_wd[:,k]))
+	pairs = lr_wd[order]
+	M     = vious[order][:,[names.index(a) for a in variants]].T
+	pairing = [(parse_arch_name(a)['encoder'],parse_arch_name(a)['decoder']) for a in variants]
 	means,bests = np.nanmean(M,axis=1),np.nanmax(M,axis=1)
 	col_means   = np.nanmean(M,axis=0)
-	best_col    = int(np.nanargmax(col_means))
 
 	cmap = LinearSegmentedColormap.from_list('blue',BLUE_RAMP)
 	cmap.set_bad('#ffffff')
@@ -659,10 +711,8 @@ def plot_iou_grid(results,out,title='',sort_by='lrate'):
 	for i in range(len(variants)):
 		j = int(np.nanargmax(M[i]))
 		ax.add_patch(Rectangle((j-.5+.06,i-.5+.06),.88,.88,fill=False,edgecolor=ORANGE,linewidth=2.2,zorder=3))
-	ax.add_patch(Rectangle((best_col-.5,-.5),1,len(variants),fill=False,edgecolor='#1f1f1f',linewidth=2.0,zorder=5,clip_on=False))
-	axc.add_patch(Rectangle((best_col-.5,-.5),1,1,fill=False,edgecolor='#1f1f1f',linewidth=2.0,zorder=5,clip_on=False))
 	for i in range(1,len(variants)):
-		if (rep[variants[i]]['encoder'],rep[variants[i]]['decoder']) != (rep[variants[i-1]]['encoder'],rep[variants[i-1]]['decoder']):
+		if pairing[i] != pairing[i-1]:
 			ax.axhline(i-.5,color=INK,linewidth=1.2)
 
 	ax.set_yticks(range(len(variants)))
@@ -680,16 +730,13 @@ def plot_iou_grid(results,out,title='',sort_by='lrate'):
 		ax.text(x1,i,f'{bests[i]:.4f}',va='center',fontsize=8,color=INK)
 	ax.text(x0,-0.85,'mean',va='center',fontsize=8,color=INK)
 	ax.text(x1,-0.85,'best',va='center',fontsize=8,color=INK)
-	axc.text(x0,0,f'{col_means[best_col]:.4f}',va='center',fontsize=8,color=INK)
 
 	cb = fig.colorbar(im,cax=cax)
 	cb.set_label('validation water IoU (selected epoch)',fontsize=9)
 	cb.outline.set_visible(False)
 	cb.ax.tick_params(labelsize=8)
-	lr,dc = pairs[best_col]
 	ax.set_title(f'{title}validation water IoU by variant and {name}\n'
-		'c = conv layers, v = ViT layers; orange outline = best run per variant;\n'
-		f'black frame = draw with the highest mean over variants (lrate {float(lr):.2e}, decay {dc})' + ('; × = run missing' if np.isnan(M).any() else ''),
+		'c = conv layers, v = ViT layers; orange outline = best run per variant' + ('; × = run missing' if np.isnan(M).any() else ''),
 		fontsize=9.5,loc='left',pad=16)
 	fig.subplots_adjust(left=0.2,right=0.93,top=0.86,bottom=0.15)
 	fig.savefig(out,dpi=200)
@@ -697,63 +744,112 @@ def plot_iou_grid(results,out,title='',sort_by='lrate'):
 	print(f'Plot written to {out}')
 
 
-def plot_lr_curves(results,out,common_lr=None,title=''):
+def plot_lr_curves(results,out,title='',variants=EXP1_CHOSEN):
 	'''
-	Small multiples, one panel per variant (rows = encoder-decoder pairings): runs as dots, the variant's own
-	quadratic (blue), the shared shape at the variant's level (dashed gray), the own peak within the range
-	(orange; open = at the range edge), and optionally a common lrate (gray line) with the variant's loss there.
+	One panel per variant (2 columns, default: the 4 chosen variants): runs as dots, the variant's own quadratic in
+	log10 lrate (blue), its peak within the searched range (orange; open = at the range edge, still rising) and its
+	best single run (black ring), with both lrates written in the panel.
 	'''
-	curves,rng = lr_curves(results)
-	if curves is None:
-		print('plot_lr_curves: not a crossed sweep, skipped')
-		return
-	plt = _pyplot()
-	lo,hi = rng
-	offsets,(c1,c2),_,_ = shared_shape_fit(curves)
-	grid = np.linspace(math.log10(lo),math.log10(hi),CURVE_POINTS)
+	# TO NDARRAY, FIT CURVES
+	vious,lr_wd,names = variants_to_ndarray(group_by_variant(results))
+	curves,(lo,hi)    = lr_curves(vious,lr_wd,names)
 
-	pairing  = {a: (parse_arch_name(a)['encoder'],parse_arch_name(a)['decoder']) for a in curves}
-	pairings = sorted(set(pairing.values()))
-	ncols    = max(list(pairing.values()).count(p) for p in pairings)
-	fig,axes = plt.subplots(len(pairings),ncols,figsize=(3.75*ncols,2.9*len(pairings)),sharex=True,sharey=True,squeeze=False)
+	plt   = _pyplot()
+	grid  = np.linspace(math.log10(lo),math.log10(hi),CURVE_POINTS)
 	ticks = [t for t in (5e-5,1e-4,2e-4,3e-4,5e-4,1e-3) if lo/1.2 <= t <= hi*1.2]
+	ncols = min(2,len(variants))
+	nrows = math.ceil(len(variants)/ncols)
+	fig,axes = plt.subplots(nrows,ncols,figsize=(4.6*ncols,3.4*nrows),sharex=True,sharey=True,squeeze=False)
 
-	for r_,pair in enumerate(pairings):
-		variants = [a for a in _variant_order(curves) if pairing[a] == pair]
-		for c_ in range(ncols):
-			ax = axes[r_,c_]
-			if c_ >= len(variants):
-				ax.axis('off')
-				continue
-			c = curves[variants[c_]]
-			own    = np.polyval(c['coef'],grid)
-			shared = offsets[variants[c_]] + c1*grid + c2*grid**2
-			if common_lr is not None:
-				ax.axvline(math.log10(common_lr),color='#c8c8c8',linewidth=1.0,zorder=0)
-			ax.scatter(np.log10(c['lrates']),c['ious'],s=14,color='#84b9f3',edgecolor='white',linewidth=0.5,zorder=2)
-			ax.plot(grid,shared,color=GRAY,linewidth=1.3,linestyle='--',zorder=3)
-			ax.plot(grid,own,color='#2370cd',linewidth=2.0,zorder=4)
-			ax.plot(math.log10(c['peak']),c['peak_iou'],'o',ms=8,mfc='white' if c['edge'] else ORANGE,mec=ORANGE,mew=2,zorder=5)
-			txt = f"peak ≥ {c['peak']:.1e} (edge)" if c['edge'] else f"peak {c['peak']:.1e}"
-			if common_lr is not None:
-				txt += f"\nloss at {common_lr:.1e}: {max(0.0,loss_at_lr(c['coef'],common_lr,lo,hi)):.4f}"
-			ax.text(0.03,0.04,txt,transform=ax.transAxes,fontsize=8,color=INK,va='bottom')
-			ax.set_title(c['label'],fontsize=9,loc='left',color=INK)
-			ax.grid(axis='y',color='#ececec',linewidth=0.8)
-			for s in ('top','right'):
-				ax.spines[s].set_visible(False)
-			ax.tick_params(labelsize=8,colors=INK,labelbottom=True)
-			ax.set_xticks([math.log10(t) for t in ticks])
-			ax.set_xticklabels([f'{t:.0e}'.replace('e-0','e-') for t in ticks])
-			if c_ == 0:
-				ax.set_ylabel('validation water IoU',fontsize=9)
-			ax.set_xlabel('learning rate (log scale)',fontsize=8)
+	for k,ax in enumerate(axes.flat):
+		if k >= len(variants):
+			ax.axis('off')
+			continue
+		a    = variants[k]
+		c    = curves[a]
+		ious = vious[:,names.index(a)]
+		i    = int(np.argmax(ious))                      # best single run
 
-	common = f'; gray line = common lrate {common_lr:.1e}' if common_lr is not None else ''
-	fig.suptitle(f'{title}IoU vs learning rate per variant, quadratic fit in log(lrate)\n'
-		"dots = runs (decay varies); blue = variant's own fit; dashed gray = shared shape at the variant's level; "
-		f'orange = own peak (open = at the edge of the searched range){common}',fontsize=10,x=0.01,ha='left')
-	fig.tight_layout(rect=(0,0,1,0.95))
+		ax.scatter(np.log10(c['lrates']),c['ious'],s=16,color='#84b9f3',edgecolor='white',linewidth=0.5,zorder=2)
+		ax.plot(grid,np.polyval(c['coef'],grid),color='#2370cd',linewidth=2.0,zorder=3)
+		ax.scatter(math.log10(lr_wd[i,0]),ious[i],s=90,facecolor='none',edgecolor='#1f1f1f',linewidth=1.6,zorder=4)
+		ax.plot(math.log10(c['peak']),c['peak_iou'],'o',ms=8,mfc='white' if c['edge'] else ORANGE,mec=ORANGE,mew=2,zorder=5)
+
+		pk  = f"peak ≥ {c['peak']:.2e} (edge)" if c['edge'] else f"peak {c['peak']:.2e}"
+		ax.text(0.03,0.04,f"{pk}\nbest run {lr_wd[i,0]:.2e}",transform=ax.transAxes,fontsize=8,color=INK,va='bottom')
+		ax.set_title(f'{a}   ({c["label"]})',fontsize=9,loc='left',color=INK)
+		ax.grid(axis='y',color='#ececec',linewidth=0.8)
+		for s_ in ('top','right'):
+			ax.spines[s_].set_visible(False)
+		ax.tick_params(labelsize=8,colors=INK,labelbottom=True)
+		ax.set_xticks([math.log10(t) for t in ticks])
+		ax.set_xticklabels([f'{t:.0e}'.replace('e-0','e-') for t in ticks])
+		if k % ncols == 0:
+			ax.set_ylabel('validation water IoU',fontsize=9)
+		ax.set_xlabel('learning rate (log scale)',fontsize=8)
+
+	fig.suptitle(f'{title}IoU vs learning rate, quadratic fit in log10(lrate)\n'
+		"dots = runs (decay varies); blue = fit; orange = peak (open = at the range edge); black ring = best run",
+		fontsize=10,x=0.01,ha='left')
+	fig.tight_layout(rect=(0,0,1,0.93))
+	fig.savefig(out,dpi=200)
+	plt.close(fig)
+	print(f'Plot written to {out}')
+
+
+def plot_wd_curves(results,out,title='',variants=EXP1_CHOSEN):
+	'''
+	Like plot_lr_curves, for weight decay: one panel per variant (2 columns, default: the 4 chosen variants): runs as
+	dots, the variant's own quadratic in log10 weight decay (fit_wd_curve, blue), its peak within the searched range
+	(orange; open = at the range edge) and its best single run (black ring), with both decays written in the panel.
+	Lrate varies along each panel and is ignored by the fit.
+	'''
+	# TO NDARRAY
+	vious,lr_wd,names = variants_to_ndarray(group_by_variant(results))
+	wds   = lr_wd[:,1]
+	lo,hi = wds.min(),wds.max()
+
+	plt   = _pyplot()
+	grid  = np.linspace(math.log10(lo),math.log10(hi),CURVE_POINTS)
+	ticks = [t for t in (1e-4,3e-4,1e-3,3e-3,1e-2,3e-2,1e-1,3e-1) if lo/1.5 <= t <= hi*1.5]
+	ncols = min(2,len(variants))
+	nrows = math.ceil(len(variants)/ncols)
+	fig,axes = plt.subplots(nrows,ncols,figsize=(4.6*ncols,3.4*nrows),sharex=True,sharey=True,squeeze=False)
+
+	for k,ax in enumerate(axes.flat):
+		if k >= len(variants):
+			ax.axis('off')
+			continue
+		a    = variants[k]
+		ious = vious[:,names.index(a)]
+		i    = int(np.argmax(ious))                      # best single run
+
+		# FIT CURVE
+		coef = fit_wd_curve(wds,ious)
+		peak,peak_iou,edge = curve_peak(coef,lo,hi)
+
+		ax.scatter(np.log10(wds),ious,s=16,color='#84b9f3',edgecolor='white',linewidth=0.5,zorder=2)
+		ax.plot(grid,np.polyval(coef,grid),color='#2370cd',linewidth=2.0,zorder=3)
+		ax.scatter(math.log10(wds[i]),ious[i],s=90,facecolor='none',edgecolor='#1f1f1f',linewidth=1.6,zorder=4)
+		ax.plot(math.log10(peak),peak_iou,'o',ms=8,mfc='white' if edge else ORANGE,mec=ORANGE,mew=2,zorder=5)
+
+		pk  = f"peak at edge {peak:.2e}" if edge else f"peak {peak:.2e}"
+		ax.text(0.03,0.04,f"{pk}\nbest run {wds[i]:.2e}",transform=ax.transAxes,fontsize=8,color=INK,va='bottom')
+		ax.set_title(f'{a}   ({variant_label(a)})',fontsize=9,loc='left',color=INK)
+		ax.grid(axis='y',color='#ececec',linewidth=0.8)
+		for s_ in ('top','right'):
+			ax.spines[s_].set_visible(False)
+		ax.tick_params(labelsize=8,colors=INK,labelbottom=True)
+		ax.set_xticks([math.log10(t) for t in ticks])
+		ax.set_xticklabels([f'{t:g}' for t in ticks])
+		if k % ncols == 0:
+			ax.set_ylabel('validation water IoU',fontsize=9)
+		ax.set_xlabel('weight decay (log scale)',fontsize=8)
+
+	fig.suptitle(f'{title}IoU vs weight decay, quadratic fit in log10(decay)\n'
+		"dots = runs (lrate varies); blue = fit; orange = peak (open = at the range edge); black ring = best run",
+		fontsize=10,x=0.01,ha='left')
+	fig.tight_layout(rect=(0,0,1,0.93))
 	fig.savefig(out,dpi=200)
 	plt.close(fig)
 	print(f'Plot written to {out}')
@@ -766,22 +862,15 @@ def plot_lr_decay(results,out,n_bins=4,title=''):
 	row and column means. Right: each draw at its (lrate, decay), colored by its mean IoU over the variants.
 	Compare cells within a column: row means also carry whatever lrates their draws happen to have.
 	'''
-	runs = {}
-	for r in scored(results):
-		runs.setdefault((float(r['lrate']),float(r['decay'])),[]).append(r['best_viou1'])
-	if len(runs) < n_bins:
-		print('plot_lr_decay: too few lrate/decay draws, skipped')
-		return
+	vious,lr_wd,_ = variants_to_ndarray(group_by_variant(results))
 	plt = _pyplot()
 	from matplotlib.colors import LinearSegmentedColormap
 	from matplotlib.ticker import FixedLocator,NullFormatter
 
-	draws = sorted(runs)
-	lr,dc = np.array([d[0] for d in draws]),np.array([d[1] for d in draws])
-	iou   = np.array([np.mean(runs[d]) for d in draws])
+	lr,dc = lr_wd[:,0],lr_wd[:,1]
+	iou   = vious.mean(axis=1)                               # each draw's mean over the variants
 	rank  = lambda v: np.argsort(np.argsort(v))*n_bins//len(v)
-	bl,bd = rank(lr),rank(dc)
-	pool  = lambda m: [x for k in np.flatnonzero(m) for x in runs[draws[k]]]
+	bl,bd = rank(lr),rank(dc)                                 # equal-count bin of each draw
 	M = np.full((n_bins,n_bins),np.nan)
 	N = np.zeros((n_bins,n_bins),int)
 	for i in range(n_bins):          # decay bin = row
@@ -789,9 +878,9 @@ def plot_lr_decay(results,out,n_bins=4,title=''):
 			m = (bd == i) & (bl == j)
 			N[i,j] = m.sum()
 			if N[i,j]:
-				M[i,j] = np.mean(pool(m))
-	col  = [np.mean(pool(bl == j)) for j in range(n_bins)]
-	row  = [np.mean(pool(bd == i)) for i in range(n_bins)]
+				M[i,j] = vious[m].mean()                     # all runs of the draws in the cell
+	col  = [vious[bl == j].mean() for j in range(n_bins)]
+	row  = [vious[bd == i].mean() for i in range(n_bins)]
 	span = lambda v,b: [f'{v[b == i].min():.1e}–{v[b == i].max():.1e}'.replace('e-0','e-') for i in range(n_bins)]
 
 	cmap = LinearSegmentedColormap.from_list('blue',BLUE_RAMP)
@@ -865,14 +954,10 @@ def plot_lr_decay(results,out,n_bins=4,title=''):
 # MAIN
 ####################################################################################################
 if __name__ == '__main__':
-	parser = argparse.ArgumentParser(description='Gather per-run epoch logs into a ranked CSV.')
+	parser = argparse.ArgumentParser(description='Summarize per-run epoch logs and plot the learning-rate response.')
 	parser.add_argument('--log-dir',required=True,help='directory containing epochs_<id>.tsv files')
 	parser.add_argument('--params',help='hparams file (default: ./hparams/<log dir name>.json)')
-	parser.add_argument('--out',help='output CSV (default: <log dir>/results.csv)')
-	parser.add_argument('--lr-candidates',type=float,nargs='+',default=list(LR_CANDIDATES),
-		help='common learning rates scored in the LEARNING-RATE CURVES table (the range top is always added)')
-	parser.add_argument('--plot-dir',help='write <run>_iou_grid.png, <run>_lr_curves.png and <run>_lr_decay.png here (needs matplotlib)')
-	parser.add_argument('--common-lr',type=float,help='common lrate marked in the lr-curve plot')
+	parser.add_argument('--plot-dir',help='write <run>_iou_grid.png, <run>_lr_curves.png, <run>_wd_curves.png and <run>_lr_decay.png here (needs matplotlib)')
 	args = parser.parse_args()
 
 	log_dir = os.path.expanduser(args.log_dir).rstrip('/')
@@ -888,16 +973,13 @@ if __name__ == '__main__':
 
 	results = load_runs(params,log_dir)
 
-	# SAVE TO CSV
-	out     = args.out or f'{log_dir}/results.csv'
-	write_csv(results,out)
-	summarize(results,args.lr_candidates)
-	print(f'\nWrote {len(results)} rows to {out}')
+	summarize(results)
 
 	# PLOTS -- SAVED TO ./figures
 	if args.plot_dir:
 		plot_dir = os.path.expanduser(args.plot_dir)
 		os.makedirs(plot_dir,exist_ok=True)
 		plot_iou_grid(results,f'{plot_dir}/{run}_iou_grid.png',title=f'{run}: ')
-		plot_lr_curves(results,f'{plot_dir}/{run}_lr_curves.png',common_lr=args.common_lr,title=f'{run}: ')
+		plot_lr_curves(results,f'{plot_dir}/{run}_lr_curves.png',title=f'{run}: ',variants=EXP1_CHOSEN)
+		plot_wd_curves(results,f'{plot_dir}/{run}_wd_curves.png',title=f'{run}: ',variants=EXP1_CHOSEN)
 		plot_lr_decay(results,f'{plot_dir}/{run}_lr_decay.png',title=f'{run}: ')
