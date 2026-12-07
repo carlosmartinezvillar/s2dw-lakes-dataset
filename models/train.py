@@ -447,7 +447,7 @@ def train_and_validate(model,dataloaders,tr_aug,va_aug,optimizer,loss_fn,schedul
 		epoch_iou = va_result['iou'][1].item() #true label iou for 2 classes
 
 		# MAX RAW IoU
-		if epoch >= 5 and best_iou < epoch_iou:
+		if epoch >= 10 and best_iou < epoch_iou: # from the end of the 10-epoch LR warmup
 			best_iou   = epoch_iou
 			best_epoch = epoch
 			chkpt_path = save_checkpoint(MODEL_DIR,model,optimizer,epoch,tr_result['loss'],va_result['loss'],best=True)

@@ -31,7 +31,7 @@ Example rows:
 Usage (from models/; --data-dir holds the s1f11_* caches):
 	python3 train_s1f11.py --data-dir /cache --net-dir ./nets --log-dir ./logs \\
 		-p hparams/<file>.json --id 100 [--device 0] [--num-workers 2] [--init-checkpoint PATH]
-Writes best_{id:03}_e{epoch:02}.pth.tar (best water IoU on hand 'valid', after epoch 5),
+Writes best_{id:03}_e{epoch:02}.pth.tar (best water IoU on hand 'valid', from epoch 10),
 {log-dir}/epochs_{id:03}.tsv (same columns as train.py) and {log-dir}/chips_{id:03}.txt
 (the training chips).
 '''
@@ -523,7 +523,7 @@ def train_and_validate(model,dataloaders,tr_aug,va_aug,optimizer,loss_fn,schedul
 		epoch_iou = va_result['iou'][1].item()
 
 		# MAX RAW IoU
-		if epoch >= 5 and best_iou < epoch_iou:
+		if epoch >= 10 and best_iou < epoch_iou: # fixed, as in train.py (not the row's warmup_epochs)
 			best_iou   = epoch_iou
 			best_epoch = epoch
 			chkpt_path = save_checkpoint(MODEL_DIR,model,optimizer,epoch,tr_result['loss'],va_result['loss'],HP,best=True)
