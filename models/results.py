@@ -625,6 +625,43 @@ def calculate_run_run_noise(results,variants=EXP1_CHOSEN):
 	return lr_noise,wd_noise
 
 
+def print_seed_results(results,alpha=0.05):
+	'''
+	Seed runs (experiments_1_seeds: each variant at one fixed lrate/decay, one run per seed). One row per variant:
+	n finished runs, min, max (best), mean and sd (ddof=1) of the validation water IoU over its seeds, and Welch's
+	t-test (scipy.stats.ttest_ind, equal_var=False: different architectures, so unpaired, variances may differ)
+	of the best variant (highest mean) against each other variant: t = (mean best - mean variant) / its standard
+	error, two-sided p. '*' = significantly worse than the best, p < alpha / (number of variants - 1)
+	(Bonferroni over the comparisons with the best). Unfinished runs (no IoU yet) are left out.
+	'''
+	# GROUP BY VARIANT: ONE IoU PER SEED
+	ious = {}
+	for r in results:
+		if not math.isnan(r['best_viou1']):
+			ious.setdefault(arch_name(r),[]).append(r['best_viou1'])
+	ious  = {a: np.array(v) for a,v in ious.items()}
+	names = sorted(ious,key=lambda a: -ious[a].mean())
+	best  = names[0]
+	cut   = alpha / max(1,len(names) - 1)
+
+	# HEADER
+	print(f'\nSEED RUNS, validation water IoU over the seeds of each variant')
+	print(f't, p = best variant vs this one, Welch two-sample t-test (two-sided)')
+	print(f'*: significantly worse than the best, p < {cut:.4f} (alpha {alpha}, Bonferroni over {len(names)-1})')
+	print(f"  {'variant':<18} | {'n':>3} | {'min':>6} | {'max':>6} | {'mean':>6} | {'sd':>6} | {'t':>5} | {'p':>6}")
+
+	for a in names:
+		v = ious[a]
+		if a == best:
+			cmp,mark = f"{'best':>5} | {'':>6}",' '
+		else:
+			test = stats.ttest_ind(ious[best],v,equal_var=False)
+			cmp  = f'{test.statistic:>5.2f} | {test.pvalue:>6.4f}'
+			mark = '*' if test.pvalue < cut else ' '
+		sd = v.std(ddof=1) if len(v) > 1 else math.nan
+		print(f"{mark} {a:<18} | {len(v):>3} | {v.min():.4f} | {v.max():.4f} | {v.mean():.4f} | {sd:.4f} | {cmp}")
+
+
 def summarize(results):
 	print_sorted(results)
 	print_averages(results)
@@ -973,10 +1010,17 @@ if __name__ == '__main__':
 
 	results = load_runs(params,log_dir)
 
-	summarize(results)
+	# SEED RUNS (ONE lrate/decay PAIR FOR EVERY RUN, e.g. experiments_1_seeds) GET THEIR OWN TABLE; THE
+	# SWEEP TABLES AND PLOTS NEED THE 40 lrate/decay DRAWS
+	seed_runs = len({(r['lrate'],r['decay']) for r in results}) == 1
+	if seed_runs:
+		print_sorted(results)
+		print_seed_results(results)
+	else:
+		summarize(results)
 
 	# PLOTS -- SAVED TO ./figures
-	if args.plot_dir:
+	if args.plot_dir and not seed_runs:
 		plot_dir = os.path.expanduser(args.plot_dir)
 		os.makedirs(plot_dir,exist_ok=True)
 		plot_iou_grid(results,f'{plot_dir}/{run}_iou_grid.png',title=f'{run}: ')
