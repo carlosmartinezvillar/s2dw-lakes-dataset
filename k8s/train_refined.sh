@@ -8,9 +8,10 @@
 #
 # Same as k8s/train.sh except that it copies {training,validation}_refined.npy
 # (refine_labels.py masks, cached in the same chip order as the bands) instead
-# of the Dynamic World {split}_masks.npy, and writes to /model_pvc/${RUN_NAME}_refined
-# and /log_pvc/${RUN_NAME}_refined, so it never overwrites the Dynamic World runs
-# of the same hyperparameter file.
+# of the Dynamic World {split}_masks.npy. Outputs go to /model_pvc/<out> and /log_pvc/<out>:
+# <out> = RUN_NAME when it starts with 'refined' (refined_seeds -> refined_seeds), else
+# ${RUN_NAME}_refined (experiments_1 -> experiments_1_refined), so it never overwrites the
+# Dynamic World runs of the same hyperparameter file.
 
 set -euo pipefail
 
@@ -37,7 +38,12 @@ NET_DIR="${CACHE_DIR}/model"
 LOG_DIR="${CACHE_DIR}/logs"
 PARAMS_FILE="./hparams/${RUN_NAME}.json"   # RELATIVE TO models/, WHERE train.py RUNS
 
-OUT_NAME="${RUN_NAME}_refined"           # KEEPS DW AND REFINED RUNS OF ONE PARAMS FILE APART
+# A refined* PARAMS FILE IS ONLY TRAINED ON REFINED LABELS: KEEP ITS NAME. ANY OTHER FILE (e.g. experiments_1)
+# ALSO HAS DW RUNS UNDER ITS NAME: SUFFIX _refined TO KEEP THE TWO APART
+case "$RUN_NAME" in
+  refined*) OUT_NAME="${RUN_NAME}" ;;
+  *)        OUT_NAME="${RUN_NAME}_refined" ;;
+esac
 MODEL_OUT_DIR="${MODEL_PVC}/${OUT_NAME}"
 LOG_OUT_DIR="${LOG_PVC}/${OUT_NAME}"
 

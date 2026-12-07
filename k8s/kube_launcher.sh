@@ -21,7 +21,8 @@
 # FIELDS REWRITTEN PER JOB (found by YAML structure, no placeholder tokens needed)
 #
 #   metadata.name        -> <run>-<id>      e.g. experiments-1-007 (RFC 1123: lowercase, no '_');
-#                           train_refined: refined-<run without experiments-1->-<id>, e.g. refined-seeds-007
+#                           train_refined: refined-<run>-<id> (refined_seeds -> refined-seeds-007,
+#                           experiments_1 -> refined-experiments-1-007)
 #   env MODEL_ID value   -> the id          e.g. 7                 (matches 'id' in the params file)
 #   env RUN_NAME value   -> the run         e.g. experiments_1     (reads models/hparams/$RUN_NAME.json)
 #   ./k8s/<name>.sh      -> ./k8s/$SCRIPT   e.g. train.sh          (the script the pod executes)
@@ -251,11 +252,14 @@ sanitize() {
 }
 NAME_PREFIX="$(sanitize "$RUN_NAME")"
 
-# train_refined.sh RUNS THE SAME PARAMS FILES AS train.sh, SO ITS JOBS NEED THEIR OWN NAMES OR
-# kubectl create REFUSES THEM WHILE THE DW JOBS EXIST: 'refined-' PLUS THE RUN NAME WITHOUT ITS
-# 'experiments-1-' PREFIX, e.g. experiments_1_seeds -> refined-seeds-000, experiments_1 -> refined-experiments-1-000
+# train_refined.sh CAN RUN THE SAME PARAMS FILES AS train.sh (e.g. experiments_1), SO ITS JOBS NEED
+# THEIR OWN NAMES OR kubectl create REFUSES THEM WHILE THE DW JOBS EXIST: A 'refined-' PREFIX, UNLESS
+# THE RUN NAME ALREADY STARTS WITH IT (refined_seeds -> refined-seeds-000, experiments_1 -> refined-experiments-1-000).
+# A refined* PARAMS FILE IS FOR REFINED LABELS ONLY: train.sh WOULD TRAIN IT ON DW LABELS INTO /model_pvc/refined*
 if [ "$SCRIPT" = "train_refined.sh" ]; then
-  NAME_PREFIX="refined-${NAME_PREFIX#experiments-1-}"
+  case "$NAME_PREFIX" in refined|refined-*) ;; *) NAME_PREFIX="refined-${NAME_PREFIX}" ;; esac
+elif [ "$SCRIPT" = "train.sh" ]; then
+  case "$NAME_PREFIX" in refined|refined-*) die "$RUN_NAME is a refined-label params file: launch it with train_refined, not train" ;; esac
 fi
 [ -n "$NAME_PREFIX" ] || die "run name '$RUN_NAME' sanitizes to an empty job name prefix"
 

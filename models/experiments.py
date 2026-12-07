@@ -10,6 +10,22 @@ import numpy as np
 import random
 import copy
 
+HPARAMS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),'hparams') # models/hparams, ANY CWD
+# (epochs, warmup_epochs) PER TRAINING SET, BATCH 32 AS IN experiments_1
+# S2DW: 100, 10 = 45,800 STEPS.
+# hand 30 STEPS/EPOCH x 1500 = 45,000,
+# weak 517 x 100 = 51,700.
+# WARMUP IS 10% OF EPOCHS IN ALL THREE.
+S1F11_EPOCHS = {
+	'hand': (1500,150),
+	'weak': (100,10)}
+ARCH_KEYS = ('encoder','decoder','init_chan','cnn_layers','vit_layers') # ONE ARCHITECTURE OF THE SWEEP
+SEEDS = list(range(476,476+30))
+PRETRAIN_STATS = { # PRETRAINING DATA -> NORMALIZATION ITS CHECKPOINTS WERE TRAINED WITH
+	's2dw':    's2dw',  # train.py (experiments_1)
+	'refined': 's2dw',  # train.py --labels refined (refined): SAME BANDS, SAME STATS
+	'weak':    'weak'}  # train_s1f11.py (weak_labeled)
+
 
 def sample(spec):
     '''
@@ -25,6 +41,15 @@ def sample(spec):
 def set_seed(seed: int):
     random.seed(seed)
     np.random.seed(seed)
+
+
+def read_hp_file(name,hp_dir=HPARAMS_DIR):
+	'''Rows of {hp_dir}/{name} (name with or without .json), checked for unique ids.'''
+	name = name if name.endswith('.json') else f"{name}.json"
+	with open(os.path.join(hp_dir,name),'r') as fp:
+		rows = [json.loads(line) for line in fp if line.strip()]
+	assert len({r['id'] for r in rows}) == len(rows), f"duplicate ids in {name}"
+	return rows
 
 
 def set_experiments(n=30,seed=476,path='./models/hparams/experiments_1.json'):
@@ -78,46 +103,6 @@ def set_experiments(n=30,seed=476,path='./models/hparams/experiments_1.json'):
 				i += 1
 
 
-HPARAMS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),'hparams') # models/hparams, ANY CWD
-
-# (epochs, warmup_epochs) PER TRAINING SET, BATCH 32 AS IN experiments_1 (S2DW: 100, 10 =
-# 45,800 STEPS). ROUND NUMBERS NEAR S2DW'S STEP COUNT: hand 30 STEPS/EPOCH x 1500 = 45,000,
-# weak 517 x 100 = 51,700. WARMUP IS 10% OF EPOCHS IN ALL THREE.
-S1F11_EPOCHS = {
-	'hand': (1500,150),
-	'weak': (100,10)}
-
-
-ARCH_KEYS = ('encoder','decoder','init_chan','cnn_layers','vit_layers') # ONE ARCHITECTURE OF THE SWEEP
-
-SEEDS = (476,477,478,479,480) # RETRAINING SEEDS OF A SELECTED RUN (476 = THE SWEEPS' OWN SEED)
-
-
-def read_hp_file(name,hp_dir=HPARAMS_DIR):
-	'''Rows of {hp_dir}/{name} (name with or without .json), checked for unique ids.'''
-	name = name if name.endswith('.json') else f"{name}.json"
-	with open(os.path.join(hp_dir,name),'r') as fp:
-		rows = [json.loads(line) for line in fp if line.strip()]
-	assert len({r['id'] for r in rows}) == len(rows), f"duplicate ids in {name}"
-	return rows
-
-
-def set_refined_experiments(arch_id,name='refined',source='experiments_1.json',template=False):
-	'''
-	Arm A': the rows of the S2DW sweep (source) that share the architecture of row arch_id,
-	unchanged (same ids, (lrate, decay) draws, batch, seed, epochs), for train.py on the
-	refined labels. The labels are not a hyperparameter: launch with k8s/train_refined.sh
-	(train.py --labels refined). Pick the best on refined validation.
-	'''
-	by_id = {r['id']: r for r in read_hp_file(source)}
-	assert arch_id in by_id, f"arch_id {arch_id} not in {source}"
-	arch = tuple(by_id[arch_id][k] for k in ARCH_KEYS)
-	rows = [dict(r) for r in by_id.values() if tuple(r[k] for k in ARCH_KEYS) == arch]
-	print(f"[{name}] {dict(zip(ARCH_KEYS,arch))}: {len(rows)} rows")
-	write_hp_file(name,rows,HPARAMS_DIR,template)
-	return rows
-
-
 def set_seed_experiments(source,best_id,name,seeds=SEEDS,template=False):
 	'''
 	Retrain row best_id of {source} (the run selected on its own validation set) once per
@@ -165,6 +150,36 @@ def set_chosen_seed_experiments(lrate,decay,n_seeds=30,first_seed=476,name='expe
 				**{k: src[0][k] for k in ARCH_KEYS},
 				'id': len(rows),'seed': seed,'epochs': src[0]['epochs'],'source': source,'variant': v})
 		print(f"[{name}] {v}: ids {len(rows)-n_seeds}-{len(rows)-1}, seeds {first_seed}-{first_seed+n_seeds-1}")
+	write_hp_file(name,rows,HPARAMS_DIR)
+	return rows
+
+
+def set_refined_experiments(arch_id,name='refined',source='experiments_1_seeds.json',template=False):
+	'''
+	Arm A': the rows of the S2DW sweep (source) that share the architecture of row arch_id,
+	unchanged (same ids, (lrate, decay) draws, batch, seed, epochs), for train.py on the
+	refined labels. The labels are not a hyperparameter: launch with k8s/train_refined.sh
+	(train.py --labels refined). Pick the best on refined validation.
+	'''
+	by_id = {r['id']: r for r in read_hp_file(source)}
+	assert arch_id in by_id, f"arch_id {arch_id} not in {source}"
+	arch = tuple(by_id[arch_id][k] for k in ARCH_KEYS)
+	rows = [dict(r) for r in by_id.values() if tuple(r[k] for k in ARCH_KEYS) == arch]
+	print(f"[{name}] {dict(zip(ARCH_KEYS,arch))}: {len(rows)} rows")
+	write_hp_file(name,rows,HPARAMS_DIR,template)
+	return rows
+
+
+def set_refined_seed_experiments(source='experiments_1_seeds.json',name='refined_seeds'):
+	'''
+	Arm A': the S2DW seed runs (source) on the refined labels, with no parameter search of their own
+	(refined.json is not run). Copies every row of source unchanged (same ids, variants, seeds, lrate,
+	decay, batch, epochs), so refined run i pairs with S2DW run i. Launch with k8s/train_refined.sh
+	(train.py --labels refined): jobs refined-seeds-XXX, outputs /model_pvc/refined_seeds, /log_pvc/refined_seeds.
+	'''
+	rows = read_hp_file(source)
+	assert not any(r.get('template') for r in rows), f"{source} is a template"
+	print(f"[{name}] copy of {source}: {len(rows)} rows")
 	write_hp_file(name,rows,HPARAMS_DIR)
 	return rows
 
@@ -237,12 +252,6 @@ def set_s2hand_experiments(arch_id,name='hand_labeled',source='experiments_1.jso
 	return set_s1f11_experiments('hand',name,arch_id,source,template=template)
 
 
-PRETRAIN_STATS = { # PRETRAINING DATA -> NORMALIZATION ITS CHECKPOINTS WERE TRAINED WITH
-	's2dw':    's2dw',  # train.py (experiments_1)
-	'refined': 's2dw',  # train.py --labels refined (refined): SAME BANDS, SAME STATS
-	'weak':    'weak'}  # train_s1f11.py (weak_labeled)
-
-
 def set_pretrained_experiments(arch_id,pretrain,init_checkpoint,finetune='hand',name=None,source='experiments_1.json',template=False):
 	'''
 	Fine tune on hand-labeled data (or weakly-labeled S2) starting from
@@ -308,8 +317,8 @@ def write_hp_file(name,rows,hp_dir=HPARAMS_DIR,template=False):
 
 
 if __name__ == '__main__':
-	# set_seed(476) #Set seed to fix list of hyperparameters
 
+	# A.
 	# S2DW SWEEP (experiments_1.json). ITS DRAWS ARE NOT SEEDED (set_seed ABOVE IS
 	# COMMENTED OUT): RERUNNING IT OVERWRITES THE BASELINE WITH DIFFERENT (lrate, decay)
 	# set_experiments(n=40,seed=476)
@@ -320,9 +329,8 @@ if __name__ == '__main__':
 	#
 	#   1. experiments_1        560 runs, DW masks           -> BEST_ARCH_ID (S2DW validation, DW)
 	#      experiments_1_seeds  EXP1_CHOSEN x 30 seeds, lr 2.5e-4, decay 0.01   train.py   k8s/train.sh
-	#   2. refined              40 draws of BEST_ARCH_ID      train.py --labels refined  k8s/train_refined.sh
-	#                                                         -> BEST_REFINED_ID (refined validation)
-	#      refined_seeds        BEST_REFINED_ID x SEEDS       k8s/train_refined.sh
+	#   2. refined              NOT RUN: NO PARAMETER SEARCH FOR A'
+	#      refined_seeds        COPY OF experiments_1_seeds   train.py --labels refined  k8s/train_refined.sh
 	#   3. hand_labeled         40 draws, S1F11 hand train    -> BEST_HAND_ID (S1F11 valid)
 	#      weak_labeled         40 draws, S1F11 weak          -> BEST_WEAK_ID (S1F11 valid)
 	#      hand/weak_labeled_seeds                            train_s1f11.py             k8s/train_s1f11.sh
@@ -343,16 +351,16 @@ if __name__ == '__main__':
 	or_id   = lambda v: arch if v is None else v   # STAND-IN BEST RUN: arch's own row
 	or_ckpt = lambda v: f'/model_pvc/template/best_{arch:03}_e00.pth.tar' if v is None else v
 
-	# SEED RUNS OF THE 4 VARIANTS CHOSEN FROM experiments_1 (results.EXP1_CHOSEN), COMMON lrate/decay
+	# B. SEED RUNS OF THE 4 VARIANTS CHOSEN FROM experiments_1 (results.EXP1_CHOSEN), COMMON lrate/decay
 	set_chosen_seed_experiments(lrate=2.5e-4,decay=0.01,n_seeds=30)
 
 	# STEP 2-3: NEED ONLY THE ARCHITECTURE
-	set_refined_experiments(arch,template=no_arch)
+	# set_refined_experiments(arch,template=no_arch) # NOT RUN: NO PARAMETER SEARCH FOR A'
 	set_s2hand_experiments(arch,template=no_arch)
 	set_s2weak_experiments(arch,template=no_arch)
 
 	# SEEDS OF EACH SWEEP: NEED ITS OWN BEST RUN
-	set_seed_experiments('refined',or_id(BEST_REFINED_ID),'refined_seeds',template=no_arch or BEST_REFINED_ID is None)
+	set_refined_seed_experiments() # A': experiments_1_seeds ON THE REFINED LABELS
 	set_seed_experiments('hand_labeled',or_id(BEST_HAND_ID),'hand_labeled_seeds',template=no_arch or BEST_HAND_ID is None)
 	set_seed_experiments('weak_labeled',or_id(BEST_WEAK_ID),'weak_labeled_seeds',template=no_arch or BEST_WEAK_ID is None)
 
