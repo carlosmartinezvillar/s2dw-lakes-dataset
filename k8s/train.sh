@@ -74,20 +74,55 @@ touch "$STDOUT_LOG_LOCAL"
 tail -F "$STDOUT_LOG_LOCAL" >> "$STDOUT_LOG_PVC" &
 TAIL_PID=$!
 
+# COPY ONE FILE INTO A PVC DIR AND CHECK IT. ON A FULL PVC (CEPH QUOTA) cp CREATED THE FILES BUT
+# WROTE NOTHING: 2026-12-08, 267 EMPTY CHECKPOINTS IN /model_pvc/experiments_1_seeds, HIDDEN BY THE
+# OLD "cp ... 2>/dev/null || true" AND MARKED .done. SO EACH COPY IS FLUSHED (sync, WHICH FAILS IF THE
+# WRITE DID) AND ITS SIZE COMPARED WITH THE SOURCE; A BAD COPY IS REMOVED, NOT LEFT AS AN EMPTY FILE.
+copy_checked() {
+  local src="$1" dst="$2/$(basename "$1")" a b
+  if ! cp "$src" "$dst" || ! sync "$dst"; then
+    echo "error: copying $src to $dst failed" >&2; rm -f "$dst"; return 1
+  fi
+  a=$(stat -c %s "$src"); b=$(stat -c %s "$dst")
+  if [ "$a" != "$b" ]; then
+    echo "error: $dst has $b bytes, $src has $a" >&2; rm -f "$dst"; return 1
+  fi
+  echo "$src -> $dst ($a bytes)"
+}
+
+# CHECKPOINTS AND LOGS TO THE PVCs. FILENAMES CARRY THE EPOCH (best_<id>_e<epoch>.pth.tar), SO A
+# RERUN'S NEW CHECKPOINTS DON'T REPLACE THE OLD ONES: THE OLD ONES OF THIS ID ARE REMOVED ONLY AFTER
+# EVERY NEW FILE IS COPIED AND CHECKED, SO A FAILED COPY KEEPS THE LAST GOOD ONES.
+save_outputs() {
+  local f ok=0 new=()
+  for f in "${NET_DIR}"/*.pth.tar; do [ -f "$f" ] && new+=("$(basename "$f")"); done
+  if [ "${#new[@]}" -eq 0 ]; then echo "error: no checkpoint in ${NET_DIR}" >&2; return 1; fi
+  for f in "${new[@]}"; do copy_checked "${NET_DIR}/$f" "$MODEL_OUT_DIR" || ok=1; done
+  for f in "${LOG_DIR}"/*.tsv; do
+    [ -f "$f" ] || continue
+    copy_checked "$f" "$LOG_OUT_DIR" || ok=1
+  done
+  [ "$ok" -eq 0 ] || return 1
+  for f in "${MODEL_OUT_DIR}"/*_"${MODEL_ID_PADDED}"_e*.pth.tar; do
+    [ -f "$f" ] || continue
+    case " ${new[*]} " in *" $(basename "$f") "*) ;; *) rm -f "$f" ;; esac
+  done
+}
+
 on_exit() {
   status=$?
   kill "$TAIL_PID" 2>/dev/null || true
-  cp "$STDOUT_LOG_LOCAL" "$STDOUT_LOG_PVC" 2>/dev/null || true
+  # A RUN WHOSE OUTPUTS DIDN'T REACH THE PVC FAILED: NON-ZERO EXIT (THE JOB SHOWS Failed; WITH
+  # backoffLimit 1 IT IS RETRIED ONCE) AND .failed INSTEAD OF .done
+  if [ "$status" -eq 0 ] && ! save_outputs 2>&1 | tee -a "$STDOUT_LOG_LOCAL"; then
+    echo "error: outputs not saved to the PVCs (full?): marking the run failed" | tee -a "$STDOUT_LOG_LOCAL" >&2
+    status=1
+  fi
+  cp "$STDOUT_LOG_LOCAL" "$STDOUT_LOG_PVC" 2>/dev/null || true # BEST EFFORT: ALSO MIRRORED DURING THE RUN
   if [ "$status" -eq 0 ]; then
-    # FILENAMES CARRY THE EPOCH (best_<id>_e<epoch>.pth.tar), SO cp ALONE WOULD
-    # LEAVE A PREVIOUS RUN'S CHECKPOINTS NEXT TO THESE. ONLY DROPPED ON SUCCESS,
-    # SO A FAILED RERUN KEEPS THE LAST GOOD ONES.
-    rm -f "${MODEL_OUT_DIR}"/*_"${MODEL_ID_PADDED}"_e*.pth.tar
-    cp -v "${NET_DIR}"/*.pth.tar "$MODEL_OUT_DIR/" 2>/dev/null || true
-    cp -v "${LOG_DIR}"/*.tsv "$LOG_OUT_DIR/" 2>/dev/null || true
     touch "$DONE_MARKER"
   else
-    touch "$FAIL_MARKER"
+    touch "$FAIL_MARKER" || true
   fi
   exit "$status"
 }

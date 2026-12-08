@@ -39,6 +39,9 @@ spec:
             value: "000"
           - name: WORKERS
             value: "4"
+          # DIRECTORY WITH THE s1f11_{train,weak,valid}_{bands,masks}.npy + _ids.txt CACHES
+          - name: S1F11_SRC
+            value: "/s1f11_pvc"
 
         command: ["/bin/sh","-c"]
         args:

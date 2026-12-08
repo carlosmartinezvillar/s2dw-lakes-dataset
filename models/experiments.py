@@ -154,6 +154,63 @@ def set_chosen_seed_experiments(lrate,decay,n_seeds=30,first_seed=476,name='expe
 	return rows
 
 
+def chosen_variants(source='experiments_1_seeds.json'):
+	'''
+	{variant: architecture (ARCH_KEYS) and batch} of the variants in {source}, in file order
+	(experiments_1_seeds: the 4 chosen from experiments_1, = results.EXP1_CHOSEN).
+	'''
+	out = {}
+	for r in read_hp_file(source):
+		arch = {k: r[k] for k in (*ARCH_KEYS,'batch')}
+		assert out.setdefault(r['variant'],arch) == arch, f"{r['variant']}: several architectures in {source}"
+	return out
+
+
+def s1f11_row(train_set,arch,lrate,decay,seed,row_id,variant,source):
+	'''One from-scratch train_s1f11.py row: epochs/warmup from S1F11_EPOCHS, mean_stdd = train_set.'''
+	epochs,warmup = S1F11_EPOCHS[train_set]
+	return {'lrate': lrate,'decay': decay,**arch,'id': row_id,'seed': seed,'epochs': epochs,
+		'warmup_epochs': warmup,'train_set': train_set,'mean_stdd': train_set,'source': source,'variant': variant}
+
+
+def set_s1f11_lr_sweep(train_set,name,lrates,decay=0.01,seed=476,source='experiments_1_seeds.json'):
+	'''
+	Arms B (train_set 'hand') and C ('weak'), from scratch: learning-rate sweep of the variants in {source}
+	(the 4 of arm A), one seed, fixed decay (experiments_1: decay doesn't matter). Ids variant by variant,
+	len(lrates) per variant (ids 0..len(lrates)-1 = the first variant). Select the lrate on Sen1Floods11
+	valid, then write the seed runs with set_s1f11_seed_experiments. Runs with train_s1f11.py.
+	'''
+	rows = []
+	for v,arch in chosen_variants(source).items():
+		for lr in lrates:
+			rows.append(s1f11_row(train_set,arch,lr,decay,seed,len(rows),v,source))
+		print(f"[{name}] {v}: ids {len(rows)-len(lrates)}-{len(rows)-1}, lrates {list(lrates)}")
+	write_hp_file(name,rows,HPARAMS_DIR)
+	return rows
+
+
+def set_s1f11_seed_experiments(train_set,name,lrate,decay=0.01,n_seeds=30,first_seed=476,
+		source='experiments_1_seeds.json'):
+	'''
+	Seed runs of arms B / C: the variants in {source} x n_seeds seeds (first_seed, ...), from scratch.
+	lrate: the sweep's choice, one value for all variants or {variant: lrate}; None writes a template
+	(stand-in 2.5e-4, refused by train_s1f11.py). Ids and seeds as in experiments_1_seeds (ids 0..n_seeds-1 =
+	the first variant, seeds 476-505), so run i of B, C and A share variant and seed.
+	'''
+	template = lrate is None
+	variants = chosen_variants(source)
+	if isinstance(lrate,dict):
+		assert set(lrate) == set(variants), f"lrate keys {sorted(lrate)} != variants {sorted(variants)}"
+	rows = []
+	for v,arch in variants.items():
+		lr = 2.5e-4 if template else lrate[v] if isinstance(lrate,dict) else lrate
+		for seed in range(first_seed,first_seed + n_seeds):
+			rows.append(s1f11_row(train_set,arch,lr,decay,seed,len(rows),v,source))
+		print(f"[{name}] {v}: ids {len(rows)-n_seeds}-{len(rows)-1}, seeds {first_seed}-{first_seed+n_seeds-1}, lrate {lr}")
+	write_hp_file(name,rows,HPARAMS_DIR,template)
+	return rows
+
+
 def set_refined_experiments(arch_id,name='refined',source='experiments_1_seeds.json',template=False):
 	'''
 	Arm A': the rows of the S2DW sweep (source) that share the architecture of row arch_id,
@@ -331,9 +388,9 @@ if __name__ == '__main__':
 	#      experiments_1_seeds  EXP1_CHOSEN x 30 seeds, lr 2.5e-4, decay 0.01   train.py   k8s/train.sh
 	#   2. refined              NOT RUN: NO PARAMETER SEARCH FOR A'
 	#      refined_seeds        COPY OF experiments_1_seeds   train.py --labels refined  k8s/train_refined.sh
-	#   3. hand_labeled         40 draws, S1F11 hand train    -> BEST_HAND_ID (S1F11 valid)
-	#      weak_labeled         40 draws, S1F11 weak          -> BEST_WEAK_ID (S1F11 valid)
-	#      hand/weak_labeled_seeds                            train_s1f11.py             k8s/train_s1f11.sh
+	#   3. hand_labeled         4 variants x 5 lrates, seed 476, decay 0.01, S1F11 hand train -> HAND_LRATE (S1F11 valid)
+	#      weak_labeled         4 variants x 5 lrates, seed 476, decay 0.01, S1F11 weak       -> WEAK_LRATE (S1F11 valid)
+	#      hand/weak_labeled_seeds  4 variants x 30 seeds (476-505), ids as experiments_1_seeds  train_s1f11.py
 	#   4. fine_tune            40 draws, hand, from S2DW_CHECKPOINT     (arm D)
 	#      fine_tune_refined    40 draws, hand, from REFINED_CHECKPOINT  (arm D')
 	#
@@ -341,14 +398,14 @@ if __name__ == '__main__':
 	# refined RUN (train_refined.sh WRITES TO /model_pvc/<run>_refined). BOTH CARRY experiments_1 IDS.
 	BEST_ARCH_ID       = None # e.g. 7
 	BEST_REFINED_ID    = None # a refined.json id (= an experiments_1 id with BEST_ARCH_ID's architecture)
-	BEST_HAND_ID       = None # a hand_labeled.json id
-	BEST_WEAK_ID       = None # a weak_labeled.json id
+	S1F11_LRATES       = [5e-5,1e-4,2.5e-4,5e-4,1e-3] # B AND C SWEEP, ~2x STEPS AROUND A's 2.5e-4
+	HAND_LRATE         = None # hand_labeled's choice: one lrate, or {variant: lrate}
+	WEAK_LRATE         = None # weak_labeled's choice: one lrate, or {variant: lrate}
 	S2DW_CHECKPOINT    = None # e.g. '/model_pvc/experiments_1/best_007_e42.pth.tar'
 	REFINED_CHECKPOINT = None # e.g. '/model_pvc/refined_refined/best_012_e57.pth.tar'
 
 	no_arch = BEST_ARCH_ID is None
 	arch    = 0 if no_arch else BEST_ARCH_ID       # STAND-IN ARCHITECTURE: experiments_1 id 0
-	or_id   = lambda v: arch if v is None else v   # STAND-IN BEST RUN: arch's own row
 	or_ckpt = lambda v: f'/model_pvc/template/best_{arch:03}_e00.pth.tar' if v is None else v
 
 	# B. SEED RUNS OF THE 4 VARIANTS CHOSEN FROM experiments_1 (results.EXP1_CHOSEN), COMMON lrate/decay
@@ -356,13 +413,13 @@ if __name__ == '__main__':
 
 	# STEP 2-3: NEED ONLY THE ARCHITECTURE
 	# set_refined_experiments(arch,template=no_arch) # NOT RUN: NO PARAMETER SEARCH FOR A'
-	set_s2hand_experiments(arch,template=no_arch)
-	set_s2weak_experiments(arch,template=no_arch)
+	set_s1f11_lr_sweep('hand','hand_labeled',S1F11_LRATES) # B
+	set_s1f11_lr_sweep('weak','weak_labeled',S1F11_LRATES) # C
 
-	# SEEDS OF EACH SWEEP: NEED ITS OWN BEST RUN
+	# SEEDS OF EACH SWEEP: NEED ITS OWN CHOICE
 	set_refined_seed_experiments() # A': experiments_1_seeds ON THE REFINED LABELS
-	set_seed_experiments('hand_labeled',or_id(BEST_HAND_ID),'hand_labeled_seeds',template=no_arch or BEST_HAND_ID is None)
-	set_seed_experiments('weak_labeled',or_id(BEST_WEAK_ID),'weak_labeled_seeds',template=no_arch or BEST_WEAK_ID is None)
+	set_s1f11_seed_experiments('hand','hand_labeled_seeds',HAND_LRATE) # TEMPLATE UNTIL HAND_LRATE IS SET
+	set_s1f11_seed_experiments('weak','weak_labeled_seeds',WEAK_LRATE) # TEMPLATE UNTIL WEAK_LRATE IS SET
 
 	# FINE-TUNING: NEEDS THE PRETRAINED CHECKPOINT
 	set_pretrained_experiments(arch,'s2dw',or_ckpt(S2DW_CHECKPOINT),finetune='hand',name='fine_tune',
