@@ -101,13 +101,14 @@ class Logger():
 
 class RecentBestTracker:
 	'''
-	Keeps track of 'n' .pth checkpoints saved as best.
+	Keeps the last 'n' .pth checkpoints saved as best (n=1: only the selected one; until 2026-12-08 the
+	last 3 improvements were kept, ~200 MB each).
 	Updates queue and removes files no longer needed.
 	'''
 
-	def __init__(self,n=3):
+	def __init__(self,n=1):
 		self.n = n
-		self.paths = [] #FIFO queue for best 3 recent
+		self.paths = [] #FIFO queue of the n most recent bests
 
 	def update(self,path):
 		self.paths.append(path)
@@ -117,7 +118,8 @@ class RecentBestTracker:
 				os.remove(old_path)
 
 	def epochs(self):
-		return ", ".join([p.split('_')[-1][1:3] for p in self.paths])
+		# best_{id:03}_e{epoch:02}.pth.tar -> epoch (hand runs reach e1499: no fixed width)
+		return ", ".join([os.path.basename(p).rsplit('_e',1)[1].split('.')[0] for p in self.paths])
 
 
 ####################################################################################################
@@ -488,7 +490,7 @@ def train_and_validate(model,dataloaders,tr_aug,va_aug,optimizer,loss_fn,schedul
 	# BEST MODEL/EPOCH METRICS
 	best_epoch = 0
 	best_iou   = 0.0
-	recent_best_iou = RecentBestTracker(n=3)
+	recent_best_iou = RecentBestTracker(n=1) # ONLY THE SELECTED CHECKPOINT
 
 	for epoch in range(epochs):
 

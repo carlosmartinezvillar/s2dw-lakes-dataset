@@ -6,8 +6,9 @@
 #   bash models/test.sh -n <nets dir> -l <log dir> -p <params.json> [options]
 #
 # For every id of the params file (or --ids), takes that id's selected checkpoint in the nets dir --
-# best_{id:03}_e{epoch}.pth.tar with the highest epoch: train.py / train_s1f11.py keep their last 3
-# improvements of validation IoU, so the highest epoch is the best -- and runs test.py once per test
+# best_{id:03}_e{epoch}.pth.tar with the highest epoch: train.py / train_s1f11.py keep only the selected
+# checkpoint since 2026-12-08, earlier runs their last 3 improvements of validation IoU, so the highest
+# epoch is the best either way -- and runs test.py once per test
 # set. Each test writes {log dir}/test_{id:03}_{set}.tsv; test.py's full output is appended to
 # {log dir}/test_stdout.log. One line per test is printed (water IoU, _iou1).
 #
