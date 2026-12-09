@@ -8,8 +8,9 @@
 # (".sh" and a "k8s/" prefix are optional) and, through it, the template
 # k8s/<script>_template.yml.
 #
-# WHAT HAPPENS, END TO END
-#   1. This script (on your laptop) reads the template k8s/<script>_template.yml and
+# END TO END
+# ----------
+#   1. This script (local) reads the template k8s/<script>_template.yml and
 #      renders one copy per id, changing only the fields listed below.
 #   2. Each rendered Job is submitted with kubectl. On the cluster the pod runs
 #        git clone .../s2dw-lakes-dataset && cd s2dw-lakes-dataset && exec bash ./k8s/train.sh
@@ -18,7 +19,22 @@
 #        models/hparams/$RUN_NAME.json, row with "id" == $MODEL_ID
 #      Checkpoints/logs are copied to /model_pvc/$RUN_NAME and /log_pvc/$RUN_NAME.
 #
+# EXPERIMENT RUNS
+# ---------------
+# A:  ./k8s/kube_launcher.sh train ./models/hparams/experiments_1.json 0 559
+# A:  ./k8s/kube_launcher.sh train ./models/hparams/experiments_1_seeds.json 0 119
+# A': ./k8s/kube_launcher.sh train_refined ./models/hparams/refined_seeds.json 0 119
+# B:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/hand_labeled.json 0 19
+# B:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/hand_labeled_seeds.json 0 119       (template until HAND_LRATE is set)
+# C:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/weak_labeled.json 0 19
+# C:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/weak_labeled_seeds.json 0 119       (template until WEAK_LRATE is set)
+# D:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/fine_tune.json 0 15
+# D:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/fine_tune_seeds.json 0 119          (template until FT_LRATE is set)
+# D': ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/fine_tune_refined_seeds.json 0 119  (template until FT_LRATE is set)
+# Templates (experiments.py __main__) are not checked here: their jobs copy the caches and then fail in train_s1f11.py.
+#
 # FIELDS REWRITTEN PER JOB (found by YAML structure, no placeholder tokens needed)
+# ------------------------
 #
 #   metadata.name        -> <run>-<id>      e.g. experiments-1-007 (RFC 1123: lowercase, no '_');
 #                           train_refined: refined-<run>-<id> (refined_seeds -> refined-seeds-007,
@@ -37,6 +53,7 @@
 #   ALLOW_DIRTY=1     submit even if the remote does not match the working tree
 #
 # Examples:
+# ----------
 #   DRY_RUN=1 ./k8s/kube_launcher.sh train ./models/hparams/experiments_1.json 0 1   # inspect two manifests
 #   ./k8s/kube_launcher.sh train ./models/hparams/experiments_1.json 0 29            # first grid config only
 #
@@ -44,7 +61,7 @@
 #   kubectl get jobs | grep experiments-1               # status
 #   kubectl logs job/experiments-1-007 -f                # follow one run
 #   kubectl delete job experiments-1-007                 # remove one (needed before resubmitting it)
-
+#
 # -e: stop on any error, -u: error on unset vars, -o pipefail: a failing stage fails the pipe
 set -euo pipefail
 
