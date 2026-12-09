@@ -9,8 +9,10 @@ import os
 import numpy as np
 import random
 import copy
+import re
 
 HPARAMS_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)),'hparams') # models/hparams, ANY CWD
+CHECKPOINTS_DIR = os.path.join(HPARAMS_DIR,'checkpoints') # LISTINGS OF /model_pvc/<run> (read_checkpoints)
 # (epochs, warmup_epochs) PER TRAINING SET, BATCH 32 AS IN experiments_1
 # S2DW: 100, 10 = 45,800 STEPS.
 # hand 30 STEPS/EPOCH x 1500 = 45,000,
@@ -211,6 +213,96 @@ def set_s1f11_seed_experiments(train_set,name,lrate,decay=0.01,n_seeds=30,first_
 	return rows
 
 
+def read_checkpoints(run,pvc='/model_pvc'):
+	'''
+	{id: checkpoint path as the training pod sees it} for the pretraining run {run}: the highest-epoch
+	best_{id:03}_e{epoch}.pth.tar of each id (the selected one: runs from before 2026-12-08 kept their last
+	3 improvements; epochs compared as numbers). Reads hparams/checkpoints/{run}.txt, one file name per
+	line, the listing of {pvc}/{run}. Write or refresh it with
+	  kubectl exec s2dw-pod -- ls /model_pvc/<run> > models/hparams/checkpoints/<run>.txt
+	'''
+	path = os.path.join(CHECKPOINTS_DIR,f'{run}.txt')
+	best,other = {},[]
+	with open(path,'r') as fp:
+		for name in (line.strip() for line in fp if line.strip()):
+			m = re.fullmatch(r'best_(\d{3})_e(\d+)\.pth\.tar',name)
+			if m is None:
+				other.append(name)
+				continue
+			i,epoch = int(m[1]),int(m[2])
+			if epoch > best.get(i,(-1,''))[0]:
+				best[i] = (epoch,name)
+	assert best, f"no best_XXX_eE.pth.tar in {path}"
+	if other:
+		print(f"WARNING: {path}: ignored {len(other)} other names, e.g. {other[:3]}")
+	return {i: f'{pvc}/{run}/{name}' for i,(epoch,name) in sorted(best.items())}
+
+
+def finetune_row(arch,lrate,decay,seed,row_id,variant,source,pretrain,init_checkpoint):
+	'''
+	One arm-D row for train_s1f11.py: a hand row (s1f11_row: same epochs and warmup as B) that starts
+	from init_checkpoint and keeps its pretraining's normalization (PRETRAIN_STATS).
+	'''
+	row = s1f11_row('hand',arch,lrate,decay,seed,row_id,variant,source)
+	return {**row,'mean_stdd': PRETRAIN_STATS[pretrain],'pretrain': pretrain,'init_checkpoint': init_checkpoint}
+
+
+def set_finetune_lr_sweep(pretrain,name,lrates,decay=0.01,seed=476,source='experiments_1_seeds.json'):
+	'''
+	Arm D (pretrain 's2dw', source experiments_1_seeds.json) or D' ('refined', refined_seeds.json):
+	learning-rate sweep of fine-tuning on all hand-labeled train chips. For each variant of {source},
+	len(lrates) rows that start from the checkpoint of that variant's seed-{seed} run of {source}
+	(read_checkpoints) and train with seed {seed}. Ids variant by variant, as in set_s1f11_lr_sweep.
+	Epochs and warmup as B (S1F11_EPOCHS['hand']), so D differs from B only in the initial weights
+	(and lrate). Select on Sen1Floods11 valid -> FT_LRATE, then set_finetune_seed_experiments.
+	'''
+	assert pretrain in ('s2dw','refined'), f"pretrain must be 's2dw' or 'refined', got {pretrain}"
+	ckpts = read_checkpoints(os.path.splitext(source)[0])
+	src   = read_hp_file(source)
+	rows  = []
+	for v,arch in chosen_variants(source).items():
+		match = [r for r in src if r['variant'] == v and r['seed'] == seed]
+		assert len(match) == 1, f"{source}: {len(match)} rows of {v} with seed {seed}"
+		src_id = match[0]['id']
+		assert src_id in ckpts, f"no checkpoint of {source} id {src_id} ({v}, seed {seed})"
+		for lr in lrates:
+			rows.append(finetune_row(arch,lr,decay,seed,len(rows),v,source,pretrain,ckpts[src_id]))
+		print(f"[{name}] {v}: ids {len(rows)-len(lrates)}-{len(rows)-1}, lrates {list(lrates)}, from {ckpts[src_id]}")
+	write_hp_file(name,rows,HPARAMS_DIR)
+	return rows
+
+
+def set_finetune_seed_experiments(pretrain,name,lrate,decay=0.01,source='experiments_1_seeds.json'):
+	'''
+	Arm D / D' seed runs, fine-tuned on all hand-labeled train chips: one row per row of {source}, with
+	the same id, variant and seed, starting from that run's own checkpoint (read_checkpoints). So D run i
+	starts from A run i (D' from A' run i) and shares variant and seed with run i of B and C.
+	lrate: fine_tune's choice, one value for all variants or {variant: lrate}; None writes a template
+	(stand-in 1e-4, refused by train_s1f11.py). Subsets of k hand-labeled chips are arm E, not here.
+	'''
+	assert pretrain in ('s2dw','refined'), f"pretrain must be 's2dw' or 'refined', got {pretrain}"
+	template = lrate is None
+	ckpts    = read_checkpoints(os.path.splitext(source)[0])
+	src      = read_hp_file(source)
+	variants = chosen_variants(source)
+	assert not any(r.get('template') for r in src), f"{source} is a template"
+	missing = [r['id'] for r in src if r['id'] not in ckpts]
+	assert not missing, f"no checkpoint for {source} ids {missing}"
+	if isinstance(lrate,dict):
+		assert set(lrate) == set(variants), f"lrate keys {sorted(lrate)} != variants {sorted(variants)}"
+	rows = []
+	for r in src:
+		v  = r['variant']
+		lr = 1e-4 if template else lrate[v] if isinstance(lrate,dict) else lrate
+		rows.append(finetune_row(variants[v],lr,decay,r['seed'],r['id'],v,source,pretrain,ckpts[r['id']]))
+	for v in variants:
+		vr = [r for r in rows if r['variant'] == v]
+		print(f"[{name}] {v}: ids {min(r['id'] for r in vr)}-{max(r['id'] for r in vr)}, "
+			f"seeds {min(r['seed'] for r in vr)}-{max(r['seed'] for r in vr)}, lrate {vr[0]['lrate']}")
+	write_hp_file(name,rows,HPARAMS_DIR,template)
+	return rows
+
+
 def set_refined_experiments(arch_id,name='refined',source='experiments_1_seeds.json',template=False):
 	'''
 	Arm A': the rows of the S2DW sweep (source) that share the architecture of row arch_id,
@@ -384,45 +476,41 @@ if __name__ == '__main__':
 	# IS WRITTEN AS A TEMPLATE: STAND-IN ID 0 / CHECKPOINT best_000_e00, EVERY ROW "template": true,
 	# WHICH train.py AND train_s1f11.py REFUSE. FILL IN EACH SELECTION AS IT COMES AND RERUN.
 	#
-	#   1. experiments_1        560 runs, DW masks           -> BEST_ARCH_ID (S2DW validation, DW)
+	#   1. experiments_1        560 runs, DW masks           -> EXP1_CHOSEN (results.py, S2DW validation)
 	#      experiments_1_seeds  EXP1_CHOSEN x 30 seeds, lr 2.5e-4, decay 0.01   train.py   k8s/train.sh
 	#   2. refined              NOT RUN: NO PARAMETER SEARCH FOR A'
 	#      refined_seeds        COPY OF experiments_1_seeds   train.py --labels refined  k8s/train_refined.sh
 	#   3. hand_labeled         4 variants x 5 lrates, seed 476, decay 0.01, S1F11 hand train -> HAND_LRATE (S1F11 valid)
 	#      weak_labeled         4 variants x 5 lrates, seed 476, decay 0.01, S1F11 weak       -> WEAK_LRATE (S1F11 valid)
 	#      hand/weak_labeled_seeds  4 variants x 30 seeds (476-505), ids as experiments_1_seeds  train_s1f11.py
-	#   4. fine_tune            40 draws, hand, from S2DW_CHECKPOINT     (arm D)
-	#      fine_tune_refined    40 draws, hand, from REFINED_CHECKPOINT  (arm D')
+	#   4. fine_tune            ARM D: 4 variants x FT_LRATES, seed 476, all hand train chips, each variant
+	#                           from its seed-476 experiments_1_seeds checkpoint -> FT_LRATE (S1F11 valid)
+	#      fine_tune_seeds          D:  4 variants x 30 seeds, run i from experiments_1_seeds run i
+	#      fine_tune_refined_seeds  D': 4 variants x 30 seeds, run i from refined_seeds run i; NO SWEEP OF
+	#                               ITS OWN (AS A'): USES FT_LRATE, SO D' RUN i DIFFERS FROM D RUN i ONLY IN ITS
+	#                               STARTING WEIGHTS. ALL train_s1f11.py, k8s/train_s1f11.sh, EPOCHS AS B.
+	#   5. ARM E (k-CHIP SUBSETS OF THE HAND TRAIN SET): NOT WRITTEN, DEPENDS ON D's RESULTS.
 	#
-	# CHECKPOINTS AS THE TRAINING POD SEES THEM: S2DW = THE BEST experiments_1 RUN, REFINED = THE BEST
-	# refined RUN (train_refined.sh WRITES TO /model_pvc/<run>_refined). BOTH CARRY experiments_1 IDS.
-	BEST_ARCH_ID       = None # e.g. 7
-	BEST_REFINED_ID    = None # a refined.json id (= an experiments_1 id with BEST_ARCH_ID's architecture)
-	S1F11_LRATES       = [5e-5,1e-4,2.5e-4,5e-4,1e-3] # B AND C SWEEP, ~2x STEPS AROUND A's 2.5e-4
-	HAND_LRATE         = None # hand_labeled's choice: one lrate, or {variant: lrate}
-	WEAK_LRATE         = None # weak_labeled's choice: one lrate, or {variant: lrate}
-	S2DW_CHECKPOINT    = None # e.g. '/model_pvc/experiments_1/best_007_e42.pth.tar'
-	REFINED_CHECKPOINT = None # e.g. '/model_pvc/refined_refined/best_012_e57.pth.tar'
-
-	no_arch = BEST_ARCH_ID is None
-	arch    = 0 if no_arch else BEST_ARCH_ID       # STAND-IN ARCHITECTURE: experiments_1 id 0
-	or_ckpt = lambda v: f'/model_pvc/template/best_{arch:03}_e00.pth.tar' if v is None else v
+	# FINE-TUNING CHECKPOINTS COME FROM THE LISTINGS hparams/checkpoints/<run>.txt (read_checkpoints):
+	#   kubectl exec s2dw-pod -- ls /model_pvc/<run> > models/hparams/checkpoints/<run>.txt
+	S1F11_LRATES = [5e-5,1e-4,2.5e-4,5e-4,1e-3] # B AND C SWEEP, ~2x STEPS AROUND A's 2.5e-4
+	HAND_LRATE   = None # hand_labeled's choice: one lrate, or {variant: lrate}
+	WEAK_LRATE   = None # weak_labeled's choice: one lrate, or {variant: lrate}
+	FT_LRATES    = [2.5e-5,5e-5,1e-4,2.5e-4] # D SWEEP: ~2x STEPS UP TO A's 2.5e-4
+	FT_LRATE     = None # fine_tune's choice: one lrate, or {variant: lrate}
 
 	# B. SEED RUNS OF THE 4 VARIANTS CHOSEN FROM experiments_1 (results.EXP1_CHOSEN), COMMON lrate/decay
 	set_chosen_seed_experiments(lrate=2.5e-4,decay=0.01,n_seeds=30)
 
-	# STEP 2-3: NEED ONLY THE ARCHITECTURE
-	# set_refined_experiments(arch,template=no_arch) # NOT RUN: NO PARAMETER SEARCH FOR A'
+	# STEP 2-4 SWEEPS
+	# set_refined_experiments(<experiments_1 id>) # NOT RUN: NO PARAMETER SEARCH FOR A'
 	set_s1f11_lr_sweep('hand','hand_labeled',S1F11_LRATES) # B
 	set_s1f11_lr_sweep('weak','weak_labeled',S1F11_LRATES) # C
+	set_finetune_lr_sweep('s2dw','fine_tune',FT_LRATES)    # D
 
 	# SEEDS OF EACH SWEEP: NEED ITS OWN CHOICE
 	set_refined_seed_experiments() # A': experiments_1_seeds ON THE REFINED LABELS
 	set_s1f11_seed_experiments('hand','hand_labeled_seeds',HAND_LRATE) # TEMPLATE UNTIL HAND_LRATE IS SET
 	set_s1f11_seed_experiments('weak','weak_labeled_seeds',WEAK_LRATE) # TEMPLATE UNTIL WEAK_LRATE IS SET
-
-	# FINE-TUNING: NEEDS THE PRETRAINED CHECKPOINT
-	set_pretrained_experiments(arch,'s2dw',or_ckpt(S2DW_CHECKPOINT),finetune='hand',name='fine_tune',
-		template=no_arch or S2DW_CHECKPOINT is None)
-	set_pretrained_experiments(arch,'refined',or_ckpt(REFINED_CHECKPOINT),finetune='hand',name='fine_tune_refined',
-		source='refined.json',template=no_arch or REFINED_CHECKPOINT is None)
+	set_finetune_seed_experiments('s2dw','fine_tune_seeds',FT_LRATE)   # D, TEMPLATE UNTIL FT_LRATE IS SET
+	set_finetune_seed_experiments('refined','fine_tune_refined_seeds',FT_LRATE,source='refined_seeds.json') # D'
