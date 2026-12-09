@@ -12,6 +12,10 @@ writes <run>_iou_grid.png, <run>_lr_curves.png and <run>_lr_decay.png. Parameter
 
 A run's score is what train.py selects its checkpoint by: the best validation water IoU (viou1) from epoch 10 on.
 
+Sen1Floods11 lr sweeps (rows with train_set: hand_labeled, weak_labeled, fine_tune) get summarize_s1f11 instead:
+fit_common_lr_curve (one quadratic in log10 lrate through all runs, per-variant offsets) and a loss table around
+its peak (lr_steps). Seed files (one lrate/decay pair) get print_sorted + print_seed_results.
+
 Steps (each a function): load_runs -> write_csv -> summarize (status, best per architecture, top 10,
 print_averages, print_layer_comparison, print_lr_curves, print_lr_bins, repeats) -> plot_iou_grid, plot_lr_curves, plot_lr_decay.
 Statistics helpers: paired_t (paired t-test with p-value), additive_fit (overall + variant + pair effects and the
@@ -302,6 +306,56 @@ def lr_curves(vious,lr_wd,names,degree=2):
 	return curves,(lo,hi)
 
 
+def fit_common_lr_curve(vious,lr_wd,names,degree=2):
+	'''
+	One curve for all variants: a common polynomial (default quadratic) in x = log10(lrate) plus a per-variant
+	offset, least squares over every scored run (NaN = unscored, left out). The offsets carry each variant's level,
+	so the peak and the shape come from all points. With every variant run at the same lrates it is the same shape
+	as one quadratic through the pooled points; the offsets keep it right with missing runs and keep variant
+	differences out of the noise. Inputs as from variants_to_ndarray. Returns a dict:
+	  coef     polyfit-style coefficients (highest power first) of the common curve, intercept = mean offset
+	  offsets  {variant: its intercept}
+	  peak, peak_iou, edge   curve_peak of the common curve within the searched range (edge = still rising there)
+	  range    (lowest, highest) lrate run
+	  noise, df  residual sd = sqrt(RSS / df), df = n points - n variants - degree
+	  n        number of points
+	'''
+	K = len(names)
+	X,y = [],[]
+	for j in range(K):
+		for lr,v in zip(lr_wd[:,0],vious[:,j]):
+			if np.isnan(v):
+				continue
+			x = math.log10(lr)
+			X.append([1.0 if i == j else 0.0 for i in range(K)] + [x**d for d in range(1,degree+1)])
+			y.append(v)
+	X,y = np.array(X),np.array(y)
+	assert len(y) > K + degree, f'{len(y)} scored runs: too few for {K} offsets and a degree-{degree} curve'
+	b,*_ = np.linalg.lstsq(X,y,rcond=None)
+	r    = y - X @ b
+	df   = len(y) - K - degree
+
+	offsets = {names[j]: float(b[j]) for j in range(K)}
+	coef    = np.array([*b[K:][::-1],float(np.mean(b[:K]))])   # highest power first, as np.polyfit
+	lo,hi   = float(np.nanmin(lr_wd[:,0])),float(np.nanmax(lr_wd[:,0]))
+	peak,peak_iou,edge = curve_peak(coef,lo,hi)
+	return {'coef': coef,'offsets': offsets,'peak': peak,'peak_iou': peak_iou,'edge': edge,'range': (lo,hi),
+		'noise': math.sqrt((r @ r) / df) if df > 0 else math.nan,'df': df,'n': len(y)}
+
+
+def lr_steps(peak,step=0.5,n_steps=3):
+	'''
+	2*n_steps+1 lrates around peak: the exact peak in the center, the others round numbers on a linear grid of
+	step in the peak's leading digit, k steps from the grid point nearest the peak (step 0.5, peak 3.16e-4:
+	1.5, 2.0, 2.5 | 3.16 | 3.5, 4.0, 4.5 e-4). Values <= 0 can occur far below the peak.
+	'''
+	unit   = step * 10**math.floor(math.log10(peak))   # e.g. 0.5e-4
+	center = round(peak / unit)                         # grid index nearest the peak
+	lrs    = np.array([float(f'{(center + k) * unit:.2e}') for k in range(-n_steps,n_steps+1)])
+	lrs[n_steps] = peak                                 # center: the exact peak
+	return lrs
+
+
 def shared_shape_fit(curves):
 	'''
 	Common quadratic in log10 lrate plus a per-variant offset (least squares). Returns ({variant: offset},
@@ -560,9 +614,6 @@ def print_iou_difference(results,variants=EXP1_CHOSEN,step=0.5,n_steps=3):
 	# FIT CURVES
 	curves,(lo,hi) = lr_curves(vious,lr_wd,names)
 
-	# GET SOME STEPS
-	offsets = np.arange(-n_steps,n_steps+1)         # steps from the center, 0 in the center
-
 	# HEADER
 	print(f'\nIoU LOSS AROUND EACH VARIANT\'S PEAK LR.')
 	print('Quadratic fit IoU ~ a*log10(lrate)^2 + b*log10(lrate) + c per variant.')
@@ -576,10 +627,7 @@ def print_iou_difference(results,variants=EXP1_CHOSEN,step=0.5,n_steps=3):
 		best,best_wd = lr_wd[np.argmax(vious[:,names.index(a)])]
 
 		# ROUNDING: grid point nearest the peak, in steps of step x 10^(peak's exponent) (3.16e-4 -> 3.0e-4)
-		unit   = step * 10**math.floor(math.log10(c['peak']))   # e.g. 0.5e-4
-		center = round(c['peak'] / unit)                          # grid index nearest the peak
-		lrs    = np.array([float(f'{(center + k) * unit:.2e}') for k in offsets])
-		lrs[n_steps] = c['peak']                                 # center: the exact peak
+		lrs  = lr_steps(c['peak'],step,n_steps)
 
 		pk    = f"{c['peak']:.2e}" + (' (edge)' if c['edge'] else '')
 		cells = [f'{max(0.0,loss_at_lr(c["coef"],lr,lo,hi)):>8.4f}' if lo <= lr <= hi else f"{'-':>8}" for lr in lrs]
@@ -659,6 +707,66 @@ def print_seed_results(results,alpha=0.05):
 			mark = '*' if test.pvalue < cut else ' '
 		sd = v.std(ddof=1) if len(v) > 1 else math.nan
 		print(f"{mark} {a:<18} | {len(v):>3} | {v.min():.4f} | {v.max():.4f} | {v.mean():.4f} | {sd:.4f} | {cmp}")
+
+
+def summarize_s1f11(results,variants=EXP1_CHOSEN,step=0.5,n_steps=3):
+	'''
+	Sen1Floods11 learning-rate sweeps (hand_labeled, weak_labeled, fine_tune: each variant at a few lrates, one
+	seed, one decay). Prints print_sorted, the validation IoU of every run (variant x lrate), the common curve
+	(fit_common_lr_curve: one quadratic in log10 lrate through all runs, per-variant offsets) with its peak and
+	residual noise, and the loss table: columns = 2*n_steps+1 lrates around the common peak (lr_steps, the peak in
+	the center), shared by all rows. Row 'common' = loss on the common curve (common peak IoU minus the curve at
+	that lrate; the same for every variant, since the offsets cancel). One row per variant = loss on its own
+	quadratic (loss_at_lr: its own peak minus its curve at that lrate), i.e. what that variant gives up at each
+	lrate, plus its own peak and its best run. Each own curve has 3 coefficients from ~5 points: rough; compare
+	the losses with the common noise. '-' = lrate outside the run range (or <= 0), or < 4 scored runs for an
+	own curve. Unfinished runs count with their best epoch so far. Returns the common fit.
+	'''
+	vious,lr_wd,names = variants_to_ndarray(group_by_variant(results))
+	order  = [a for a in variants if a in names] + [a for a in names if a not in variants]
+	lrates = lr_wd[:,0]
+	common = fit_common_lr_curve(vious,lr_wd,names)
+	lo,hi  = common['range']
+
+	print_sorted(results)
+
+	# EVERY RUN: VARIANT x LRATE (decay is the same for all; NaN = no score yet)
+	print(f'\nVALIDATION WATER IoU PER RUN (best epoch from {MIN_EPOCH}; unfinished runs: best so far)')
+	print(f"{'variant':<18} | " + ' '.join(f'{lr:>8.2e}' for lr in lrates))
+	for a in order:
+		col = vious[:,names.index(a)]
+		print(f'{a:<18} | ' + ' '.join(f"{'-':>8}" if np.isnan(v) else f'{v:>8.4f}' for v in col))
+
+	# COMMON CURVE
+	c = common['coef']
+	print(f"\nCOMMON LR CURVE: IoU ~ {c[0]:.4f}*x^2 {c[1]:+.4f}*x + offset(variant), x = log10(lrate), "
+		f"{common['n']} runs, lrates {lo:.2e}-{hi:.2e}")
+	print(f"peak {common['peak']:.2e}" + (' (edge: still rising at a range end, extend the sweep)' if common['edge'] else '')
+		+ f" | residual sd (run-to-run noise) {common['noise']:.4f}, df {common['df']}")
+
+	# LOSS TABLE: SHARED lrate COLUMNS AROUND THE COMMON PEAK
+	lrs   = lr_steps(common['peak'],step,n_steps)
+	inside = lambda lr: lr > 0 and lo <= lr <= hi
+	print(f'\nIoU LOSS AT EACH lrate (columns: common peak in the center, steps of {step} in its leading digit)')
+	print('common = loss on the common curve; variant rows = loss on the variant\'s own quadratic (own peak - curve at lrate)')
+	print(f"{'':<18} | {'own peak':>15} | {'best run':>17} | " + ' '.join(f'{lr:>8.2e}' if lr > 0 else f"{'-':>8}" for lr in lrs))
+	cells = [f"{max(0.0,common['peak_iou'] - curve_value(common['coef'],lr)):>8.4f}" if inside(lr) else f"{'-':>8}" for lr in lrs]
+	print(f"{'common':<18} | {'':>15} | {'':>17} | " + ' '.join(cells))
+	for a in order:
+		col  = vious[:,names.index(a)]
+		ok   = ~np.isnan(col)
+		ib   = int(np.nanargmax(col)) if ok.any() else None
+		best = f'{lrates[ib]:.2e} {col[ib]:.4f}' if ib is not None else '-'
+		if ok.sum() < 4:  # A QUADRATIC THROUGH 3 POINTS HAS NO RESIDUAL: NOT A FIT
+			print(f"{a:<18} | {'-':>15} | {best:>17} | " + ' '.join(f"{'-':>8}" for _ in lrs))
+			continue
+		coef = fit_lr_curve(lrates[ok],col[ok])
+		peak,_,edge = curve_peak(coef,lo,hi)
+		pk    = f'{peak:.2e}' + (' (edge)' if edge else '')
+		cells = [f'{max(0.0,loss_at_lr(coef,lr,lo,hi)):>8.4f}' if inside(lr) else f"{'-':>8}" for lr in lrs]
+		print(f'{a:<18} | {pk:>15} | {best:>17} | ' + ' '.join(cells))
+
+	return common
 
 
 def summarize(results):
@@ -1011,15 +1119,20 @@ if __name__ == '__main__':
 
 	# SEED RUNS (ONE lrate/decay PAIR FOR EVERY RUN, e.g. experiments_1_seeds) GET THEIR OWN TABLE; THE
 	# SWEEP TABLES AND PLOTS NEED THE 40 lrate/decay DRAWS
+	# SEN1FLOODS11 SWEEPS (rows with train_set: hand_labeled, weak_labeled, fine_tune; a few lrates per variant)
+	# GET summarize_s1f11; NO PLOTS FOR THEM YET
 	seed_runs = len({(r['lrate'],r['decay']) for r in results}) == 1
+	s1f11     = any(r.get('train_set') for r in results)
 	if seed_runs:
 		print_sorted(results)
 		print_seed_results(results)
+	elif s1f11:
+		summarize_s1f11(results)
 	else:
 		summarize(results)
 
 	# PLOTS -- SAVED TO ./figures
-	if args.plot_dir and not seed_runs:
+	if args.plot_dir and not seed_runs and not s1f11:
 		plot_dir = os.path.expanduser(args.plot_dir)
 		os.makedirs(plot_dir,exist_ok=True)
 		plot_iou_grid(results,f'{plot_dir}/{run}_iou_grid.png',title=f'{run}: ')

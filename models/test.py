@@ -15,7 +15,9 @@ model (arm D: train_set 'hand', S2DW-pretrained) keeps the stats of its pretrain
 Checkpoints from train_s1f11.py also store mean_stdd, which must agree.
 
 Metrics are pooled over all labeled pixels of the test set (per-class acc, tpr, ppv, iou),
-written to {log-dir}/test_{id:03}_{test-set}.tsv ({test-set} = s2dw_refined with --labels refined). Per-chip mean IoU and the water-fraction
+written to {log-dir}/test_{id:03}_{test-set}.tsv ({test-set} = s2dw_refined with --labels refined),
+followed by the confusion-matrix counts tn, fp, fn, tp (class 1 = water; ignored pixels left out),
+the number of tiles and the checkpoint file name. Per-chip mean IoU and the water-fraction
 groups are in eval_sen1floods11.py.
 
 Usage (from models/):
@@ -188,8 +190,11 @@ def total_time_decorator(orig_func):
 	return wrapper
 
 
-def log_results(path,metrics):
-
+def log_results(path,metrics,extra=None):
+	'''
+	One header line and one row: per-class metrics ({prefix}{class}, 5 decimals), then the columns of
+	extra ({column: value}, written as given), e.g. the confusion-matrix counts and the checkpoint name.
+	'''
 	n_classes = len(metrics['_ppv'])
 	metric_str = metrics.keys()
 	header = []
@@ -200,10 +205,14 @@ def log_results(path,metrics):
 	for prefix in metric_str:
 		result += [f"{metrics[prefix][c]:.5f}" for c in range(n_classes)]
 
+	# EXTRA COLUMNS AFTER THE METRICS (test.sh FINDS _iou1 BY NAME, SO APPENDING IS SAFE)
+	for k,v in (extra or {}).items():
+		header.append(k)
+		result.append(str(v))
 
 	with open(path,'w') as fp:
 		fp.write('\t'.join(header)+'\n')
-		fp.write('\t'.join(result))
+		fp.write('\t'.join(result)+'\n')
 
 	# STDOUT
 	print('\t'.join(header))
@@ -325,7 +334,7 @@ def save_prediction_images(model,dataloader,aug,test_set,n_classes=2,n_images=30
 
 
 @total_time_decorator
-def test(model,dataloader,aug,device,n_classes,test_set):
+def test(model,dataloader,aug,device,n_classes,test_set,checkpoint=''):
 
 	# Count samples in GPU
 	sample_sum = torch.zeros(1,device=device)
@@ -357,9 +366,12 @@ def test(model,dataloader,aug,device,n_classes,test_set):
 	ppv,tpr,acc,iou = calculate_metrics(cpu_mat)
 	print(f"{int(sample_sum.item())} tiles, {int(cpu_mat.sum())} labeled pixels")
 
-	# LOG RESULT
+	# LOG RESULT -- PLUS THE RAW COUNTS (ROWS = TRUTH, COLUMNS = PREDICTION; CLASS 1 = WATER), SO RESULTS CAN
+	# BE POOLED EXACTLY ACROSS TEST SETS OR SEEDS, AND THE CHECKPOINT THAT PRODUCED THEM
 	results = {'_acc':acc,'_tpr':tpr,'_ppv':ppv,'_iou':iou} #irrespective order
-	log_results(log_path,results)
+	extra   = {'tn': int(cpu_mat[0,0]),'fp': int(cpu_mat[0,1]),'fn': int(cpu_mat[1,0]),'tp': int(cpu_mat[1,1]),
+		'tiles': int(sample_sum.item()),'checkpoint': checkpoint}
+	log_results(log_path,results,extra)
 
 
 if __name__ == '__main__':
@@ -432,4 +444,4 @@ if __name__ == '__main__':
 		sys.exit(0)
 
 	# RUN TEST
-	test(net,test_loader,aug,CUDA_DEV,n_classes,tag)
+	test(net,test_loader,aug,CUDA_DEV,n_classes,tag,checkpoint=os.path.basename(checkpoint_path))
