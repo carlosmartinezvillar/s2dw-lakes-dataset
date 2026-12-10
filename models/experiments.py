@@ -247,7 +247,7 @@ def finetune_row(arch,lrate,decay,seed,row_id,variant,source,pretrain,init_check
 	return {**row,'mean_stdd': PRETRAIN_STATS[pretrain],'pretrain': pretrain,'init_checkpoint': init_checkpoint}
 
 
-def set_finetune_lr_sweep(pretrain,name,lrates,decay=0.01,seed=476,source='experiments_1_seeds.json'):
+def set_finetune_lr_sweep(pretrain,name,lrates,decay=0.01,seed=476,source='experiments_1_seeds.json',ext_lrates=()):
 	'''
 	Arm D (pretrain 's2dw', source experiments_1_seeds.json) or D' ('refined', refined_seeds.json):
 	learning-rate sweep of fine-tuning on all hand-labeled train chips. For each variant of {source},
@@ -255,19 +255,24 @@ def set_finetune_lr_sweep(pretrain,name,lrates,decay=0.01,seed=476,source='exper
 	(read_checkpoints) and train with seed {seed}. Ids variant by variant, as in set_s1f11_lr_sweep.
 	Epochs and warmup as B (S1F11_EPOCHS['hand']), so D differs from B only in the initial weights
 	(and lrate). Select on Sen1Floods11 valid -> FT_LRATE, then set_finetune_seed_experiments.
+	ext_lrates: lrates added after the first launch, appended after all rows of lrates (again variant by
+	variant), so the ids of the launched rows don't change.
 	'''
 	assert pretrain in ('s2dw','refined'), f"pretrain must be 's2dw' or 'refined', got {pretrain}"
 	ckpts = read_checkpoints(os.path.splitext(source)[0])
 	src   = read_hp_file(source)
 	rows  = []
-	for v,arch in chosen_variants(source).items():
-		match = [r for r in src if r['variant'] == v and r['seed'] == seed]
-		assert len(match) == 1, f"{source}: {len(match)} rows of {v} with seed {seed}"
-		src_id = match[0]['id']
-		assert src_id in ckpts, f"no checkpoint of {source} id {src_id} ({v}, seed {seed})"
-		for lr in lrates:
-			rows.append(finetune_row(arch,lr,decay,seed,len(rows),v,source,pretrain,ckpts[src_id]))
-		print(f"[{name}] {v}: ids {len(rows)-len(lrates)}-{len(rows)-1}, lrates {list(lrates)}, from {ckpts[src_id]}")
+	for lrs in (lrates,ext_lrates):
+		for v,arch in chosen_variants(source).items():
+			if not lrs:
+				break
+			match = [r for r in src if r['variant'] == v and r['seed'] == seed]
+			assert len(match) == 1, f"{source}: {len(match)} rows of {v} with seed {seed}"
+			src_id = match[0]['id']
+			assert src_id in ckpts, f"no checkpoint of {source} id {src_id} ({v}, seed {seed})"
+			for lr in lrs:
+				rows.append(finetune_row(arch,lr,decay,seed,len(rows),v,source,pretrain,ckpts[src_id]))
+			print(f"[{name}] {v}: ids {len(rows)-len(lrs)}-{len(rows)-1}, lrates {list(lrs)}, from {ckpts[src_id]}")
 	write_hp_file(name,rows,HPARAMS_DIR)
 	return rows
 
@@ -483,7 +488,7 @@ if __name__ == '__main__':
 	#   3. hand_labeled         4 variants x 5 lrates, seed 476, decay 0.01, S1F11 hand train -> HAND_LRATE (S1F11 valid)
 	#      weak_labeled         4 variants x 5 lrates, seed 476, decay 0.01, S1F11 weak       -> WEAK_LRATE (S1F11 valid)
 	#      hand/weak_labeled_seeds  4 variants x 30 seeds (476-505), ids as experiments_1_seeds  train_s1f11.py
-	#   4. fine_tune            ARM D: 4 variants x FT_LRATES, seed 476, all hand train chips, each variant
+	#   4. fine_tune            ARM D: 4 variants x FT_LRATES (+ FT_LRATES_EXT, ids 16-23), seed 476, all hand train chips, each variant
 	#                           from its seed-476 experiments_1_seeds checkpoint -> FT_LRATE (S1F11 valid)
 	#      fine_tune_seeds          D:  4 variants x 30 seeds, run i from experiments_1_seeds run i
 	#      fine_tune_refined_seeds  D': 4 variants x 30 seeds, run i from refined_seeds run i; NO SWEEP OF
@@ -494,9 +499,15 @@ if __name__ == '__main__':
 	# FINE-TUNING CHECKPOINTS COME FROM THE LISTINGS hparams/checkpoints/<run>.txt (read_checkpoints):
 	#   kubectl exec s2dw-pod -- ls /model_pvc/<run> > models/hparams/checkpoints/<run>.txt
 	S1F11_LRATES = [5e-5,1e-4,2.5e-4,5e-4,1e-3] # B AND C SWEEP, ~2x STEPS AROUND A's 2.5e-4
-	HAND_LRATE   = None # hand_labeled's choice: one lrate, or {variant: lrate}
-	WEAK_LRATE   = None # weak_labeled's choice: one lrate, or {variant: lrate}
-	FT_LRATES    = [2.5e-5,5e-5,1e-4,2.5e-4] # D SWEEP: ~2x STEPS UP TO A's 2.5e-4
+	# hand_labeled (2026-12-10): ONE CURVE PER ENCODER TYPE FITS BETTER THAN A SHARED ONE (F 7.5, p 0.008).
+	# ViT ENCODERS PEAK AT ~2.9e-4; CNN ENCODERS STILL RISE AT THE SWEEP'S EDGE (1e-3), OPTIMUM MAY BE HIGHER.
+	HAND_LRATE   = {'cnn-cnn cnn2 vit0': 1e-3,'cnn-vit cnn2 vit2': 1e-3,
+	                'vit-cnn cnn3 vit1': 2.5e-4,'vit-vit cnn3 vit1': 2.5e-4}
+	# weak_labeled (2026-12-10): NO ENCODER OR VARIANT DIFFERENCE (p 0.24 / 0.41); COMMON PEAK 1.43e-4.
+	WEAK_LRATE   = 1e-4
+	FT_LRATES    = [2.5e-5,5e-5,1e-4,2.5e-4] # D SWEEP: ~2x STEPS UP TO A's 2.5e-4 (ids 0-15)
+	# fine_tune (2026-12-10): EVERY VARIANT BEST AT 2.5e-4, STILL RISING -> EXTEND UP TO B's TOP (ids 16-23)
+	FT_LRATES_EXT = [5e-4,1e-3]
 	FT_LRATE     = None # fine_tune's choice: one lrate, or {variant: lrate}
 
 	# B. SEED RUNS OF THE 4 VARIANTS CHOSEN FROM experiments_1 (results.EXP1_CHOSEN), COMMON lrate/decay
@@ -506,11 +517,11 @@ if __name__ == '__main__':
 	# set_refined_experiments(<experiments_1 id>) # NOT RUN: NO PARAMETER SEARCH FOR A'
 	set_s1f11_lr_sweep('hand','hand_labeled',S1F11_LRATES) # B
 	set_s1f11_lr_sweep('weak','weak_labeled',S1F11_LRATES) # C
-	set_finetune_lr_sweep('s2dw','fine_tune',FT_LRATES)    # D
+	set_finetune_lr_sweep('s2dw','fine_tune',FT_LRATES,ext_lrates=FT_LRATES_EXT) # D
 
 	# SEEDS OF EACH SWEEP: NEED ITS OWN CHOICE
 	set_refined_seed_experiments() # A': experiments_1_seeds ON THE REFINED LABELS
-	set_s1f11_seed_experiments('hand','hand_labeled_seeds',HAND_LRATE) # TEMPLATE UNTIL HAND_LRATE IS SET
-	set_s1f11_seed_experiments('weak','weak_labeled_seeds',WEAK_LRATE) # TEMPLATE UNTIL WEAK_LRATE IS SET
+	set_s1f11_seed_experiments('hand','hand_labeled_seeds',HAND_LRATE) # B
+	set_s1f11_seed_experiments('weak','weak_labeled_seeds',WEAK_LRATE) # C
 	set_finetune_seed_experiments('s2dw','fine_tune_seeds',FT_LRATE)   # D, TEMPLATE UNTIL FT_LRATE IS SET
 	set_finetune_seed_experiments('refined','fine_tune_refined_seeds',FT_LRATE,source='refined_seeds.json') # D'

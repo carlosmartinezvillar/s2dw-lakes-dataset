@@ -25,10 +25,11 @@
 # A:  ./k8s/kube_launcher.sh train ./models/hparams/experiments_1_seeds.json 0 119
 # A': ./k8s/kube_launcher.sh train_refined ./models/hparams/refined_seeds.json 0 119
 # B:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/hand_labeled.json 0 19
-# B:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/hand_labeled_seeds.json 0 119       (template until HAND_LRATE is set)
+# B:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/hand_labeled_seeds.json 0 119
 # C:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/weak_labeled.json 0 19
-# C:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/weak_labeled_seeds.json 0 119       (template until WEAK_LRATE is set)
+# C:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/weak_labeled_seeds.json 0 119
 # D:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/fine_tune.json 0 15
+# D:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/fine_tune.json 16 23                 (lrate extension 5e-4, 1e-3)
 # D:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/fine_tune_seeds.json 0 119          (template until FT_LRATE is set)
 # D': ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/fine_tune_refined_seeds.json 0 119  (template until FT_LRATE is set)
 # Templates (experiments.py __main__) are not checked here: their jobs copy the caches and then fail in train_s1f11.py.
