@@ -205,7 +205,7 @@ def log_results(path,metrics,extra=None):
 	for prefix in metric_str:
 		result += [f"{metrics[prefix][c]:.5f}" for c in range(n_classes)]
 
-	# EXTRA COLUMNS AFTER THE METRICS (test.sh FINDS _iou1 BY NAME, SO APPENDING IS SAFE)
+	# EXTRA COLUMNS AFTER THE METRICS (test_loop.sh FINDS _iou1 BY NAME, SO APPENDING IS SAFE)
 	for k,v in (extra or {}).items():
 		header.append(k)
 		result.append(str(v))

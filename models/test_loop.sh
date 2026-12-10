@@ -3,7 +3,7 @@
 # Test many checkpoints of one run with test.py, on a local machine with a GPU and the checkpoints on
 # local disk (copying them to a cluster job would leave the GPU idle: ~245 MB x 120 checkpoints).
 #
-#   bash models/test.sh -n <nets dir> -l <log dir> -p <params.json> [options]
+#   bash models/test_loop.sh -n <nets dir> -l <log dir> -p <params.json> [options]
 #
 # For every id of the params file (or --ids), takes that id's selected checkpoint in the nets dir --
 # best_{id:03}_e{epoch}.pth.tar with the highest epoch: train.py / train_s1f11.py keep only the selected
@@ -31,9 +31,9 @@
 # refuses: GPUValidationTransform uses the S2DW stats); those tests are skipped with a note.
 #
 # Examples:
-#   bash models/test.sh -n ~/nets/experiments_1_seeds -l ~/Desktop/s2dw-logs/experiments_1_seeds \
+#   bash models/test_loop.sh -n ~/nets/experiments_1_seeds -l ~/Desktop/s2dw-logs/experiments_1_seeds \
 #        -p models/hparams/experiments_1_seeds.json --ids "0 30 60 90"     # seed 476 of each variant
-#   bash models/test.sh -n ~/nets/refined_seeds -l ~/Desktop/s2dw-logs/refined_seeds \
+#   bash models/test_loop.sh -n ~/nets/refined_seeds -l ~/Desktop/s2dw-logs/refined_seeds \
 #        -p models/hparams/refined_seeds.json                               # A', all 120
 
 set -uo pipefail
