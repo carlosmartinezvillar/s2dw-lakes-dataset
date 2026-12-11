@@ -22,14 +22,14 @@ spec:
 
         resources:
           limits:
-            memory: 20Gi
+            memory: 16Gi
             cpu: 4
-            ephemeral-storage: 12Gi
+            ephemeral-storage: 20Gi
             nvidia.com/a100: 1
           requests:
-            memory: 20Gi
+            memory: 16Gi
             cpu: 4
-            ephemeral-storage: 12Gi
+            ephemeral-storage: 20Gi
             nvidia.com/a100: 1
 
         env:
