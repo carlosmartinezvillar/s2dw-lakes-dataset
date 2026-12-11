@@ -97,3 +97,10 @@ spec:
                 # - NVIDIA-RTX-A6000
                 # - NVIDIA-A100-PCIE-40GB
                 - NVIDIA-A100-SXM4-80GB
+              # ONLY THE TWO MIZZOU NODES (2026-12-11): CUDA FAILS (cuInit -> 919) ON node-1-3, node-1-4 AND
+              # node-2-2.sdsc.optiputer.net, AND THE TOLERATION ABOVE ALLOWS THE MIZZOU NODES WITHOUT LIMITING PODS TO THEM
+              - key: kubernetes.io/hostname
+                operator: In
+                values:
+                - gpn-fiona-mizzou-1.rnet.missouri.edu
+                - gpn-fiona-mizzou-2.rnet.missouri.edu
