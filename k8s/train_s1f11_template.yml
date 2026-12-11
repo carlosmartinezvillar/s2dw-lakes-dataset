@@ -81,7 +81,7 @@ spec:
       - name: dshm
         emptyDir:
           medium: Memory
-          sizeLimit: 8Gi
+          sizeLimit: 4Gi
 
       restartPolicy: Never
 
