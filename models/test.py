@@ -17,8 +17,12 @@ Checkpoints from train_s1f11.py also store mean_stdd, which must agree.
 Metrics are pooled over all labeled pixels of the test set (per-class acc, tpr, ppv, iou),
 written to {log-dir}/test_{id:03}_{test-set}.tsv ({test-set} = s2dw_refined with --labels refined),
 followed by the confusion-matrix counts tn, fp, fn, tp (class 1 = water; ignored pixels left out),
-the number of tiles and the checkpoint file name. Per-chip mean IoU and the water-fraction
-groups are in eval_sen1floods11.py.
+the number of tiles, the per-chip columns and the checkpoint file name. Per chip: chips (S2DW: one
+256 px tile; Sen1Floods11: one 512 px chip = its 4 tiles, grouped by s1f11_<split>_ids.txt),
+chips_scored (chips whose water IoU is defined: some water in the label or the prediction) and
+chip_mean_iou1 (mean water IoU over those chips, as eval_sen1floods11.py's). Every chip's counts and
+IoU go to {log-dir}/chipiou_{id:03}_{test-set}.tsv (chip tn fp fn tp iou1), for paired comparisons
+across arms and seeds. The water-fraction groups are in eval_sen1floods11.py.
 
 Usage (from models/):
 	python3 test.py --data-dir /cache --checkpoint ./nets/best_015_e21.pth.tar --log-dir ./logs \\
@@ -180,6 +184,52 @@ def update_confusion_matrix(confmat,T,Y,n_classes):
 	confmat += binc.view(n_classes,n_classes)
 
 
+def tile_confusion(T,Y,n_classes):
+	'''
+	Confusion counts of each tile in a batch, (B, n_classes**2) in the order of update_confusion_matrix
+	([TN,FP,FN,TP] for 2 classes); ignored pixels left out. One bincount for the batch: tile b's
+	bins are offset by b*(n_classes**2+1), the +1 being its ignored bin.
+	'''
+	B    = T.shape[0]
+	nn   = n_classes*n_classes
+	idx  = torch.where(T == IGNORE,nn,T*n_classes + Y).reshape(B,-1).to(torch.int64)
+	idx  = idx + (nn+1)*torch.arange(B,device=idx.device).unsqueeze(1)
+	binc = torch.bincount(idx.flatten(),minlength=B*(nn+1))
+	return binc.view(B,nn+1)[:,:nn]
+
+
+def load_chip_ids(test_set,n_tiles):
+	'''
+	Chip of every tile, in cache order. S2DW: each 256 px tile is a chip (named by its row; the cache
+	rows are the sorted _B0X.tif names). Sen1Floods11: a 512 px chip is 4 tiles, ids <chip>_<row>_<col>
+	in {DATA_DIR}/s1f11_<split>_ids.txt (written with the cache by dataloader.build_cached_s1f11).
+	'''
+	if test_set == 's2dw':
+		return [f"row{i:05}" for i in range(n_tiles)]
+	path = f"{DATA_DIR}/{TEST_CACHE[test_set]}_ids.txt"
+	assert os.path.isfile(path), f"No tile ids at {path}: needed to group the tiles into chips"
+	with open(path) as fp:
+		ids = [line.strip() for line in fp if line.strip()]
+	assert len(ids) == n_tiles, f"{path} has {len(ids)} ids for {n_tiles} tiles"
+	return [i.rsplit('_',2)[0] for i in ids]
+
+
+def chip_iou(tile_counts,chip_ids):
+	'''
+	Sum tile counts (N, 4: TN,FP,FN,TP) per chip and compute each chip's water IoU = TP/(TP+FP+FN).
+	NaN where undefined (no water in the label nor in the prediction, or no labeled pixel), as in
+	eval_sen1floods11.py. Returns (chip names in order of first appearance, counts (C, 4), iou (C,)).
+	'''
+	chips  = list(dict.fromkeys(chip_ids))
+	where  = {c:i for i,c in enumerate(chips)}
+	counts = np.zeros((len(chips),4),np.int64)
+	np.add.at(counts,np.array([where[c] for c in chip_ids]),tile_counts)
+	tn,fp,fn,tp = counts.T
+	den = tp + fp + fn
+	iou = np.where(den > 0,tp/np.maximum(den,1),np.nan)
+	return chips,counts,iou
+
+
 def total_time_decorator(orig_func):
 	@wraps(orig_func)
 	def wrapper(*args, **kwargs):
@@ -334,12 +384,18 @@ def save_prediction_images(model,dataloader,aug,test_set,n_classes=2,n_images=30
 
 
 @total_time_decorator
-def test(model,dataloader,aug,device,n_classes,test_set,checkpoint=''):
-
+def test(model,dataloader,aug,device,n_classes,test_set,checkpoint='',chip_ids=None):
+	'''
+	Pooled metrics from one confusion matrix accumulated on the GPU, plus the mean of per-chip water
+	IoUs (chips where it is defined) if chip_ids (one per tile, in loader order) is given; the
+	per-chip counts go to {LOG_DIR}/chipiou_{id:03}_{test_set}.tsv.
+	'''
 	# Count samples in GPU
 	sample_sum = torch.zeros(1,device=device)
 	gpu_mat    = torch.zeros((n_classes,n_classes),device=device,dtype=torch.int64)
+	tile_mats  = [] # PER-TILE COUNTS, (B, n_classes**2) PER BATCH, KEPT ON THE GPU
 	log_path   = f"{LOG_DIR}/test_{model.model_id:03}_{test_set}.tsv"
+	chip_path  = f"{LOG_DIR}/chipiou_{model.model_id:03}_{test_set}.tsv"
 
 	# PASS TEST SET
 	model.eval()
@@ -360,6 +416,8 @@ def test(model,dataloader,aug,device,n_classes,test_set,checkpoint=''):
 			# APPEND COUNTS
 			sample_sum += X.size(0)
 			update_confusion_matrix(gpu_mat,T,Y_hard,n_classes)
+			if chip_ids is not None:
+				tile_mats.append(tile_confusion(T,Y_hard,n_classes))
 
 	# GET METRICS OVER ENTIRE SET
 	cpu_mat = gpu_mat.cpu() #syncs gpu-cpu
@@ -370,7 +428,24 @@ def test(model,dataloader,aug,device,n_classes,test_set,checkpoint=''):
 	# BE POOLED EXACTLY ACROSS TEST SETS OR SEEDS, AND THE CHECKPOINT THAT PRODUCED THEM
 	results = {'_acc':acc,'_tpr':tpr,'_ppv':ppv,'_iou':iou} #irrespective order
 	extra   = {'tn': int(cpu_mat[0,0]),'fp': int(cpu_mat[0,1]),'fn': int(cpu_mat[1,0]),'tp': int(cpu_mat[1,1]),
-		'tiles': int(sample_sum.item()),'checkpoint': checkpoint}
+		'tiles': int(sample_sum.item())}
+
+	# PER CHIP: MEAN OF THE CHIPS' WATER IoUs (CHIPS WHERE IT IS DEFINED), AND EVERY CHIP'S COUNTS TO chip_path
+	if chip_ids is not None:
+		tiles = torch.cat(tile_mats).cpu().numpy()
+		assert len(tiles) == len(chip_ids), f"{len(tiles)} tiles tested, {len(chip_ids)} chip ids"
+		assert (tiles.sum(0) == cpu_mat.flatten().numpy()).all(), "per-tile counts don't add up to the pooled matrix"
+		chips,counts,chip_ious = chip_iou(tiles,chip_ids)
+		scored = ~np.isnan(chip_ious)
+		extra.update({'chips': len(chips),'chips_scored': int(scored.sum()),
+			'chip_mean_iou1': f"{chip_ious[scored].mean():.5f}" if scored.any() else 'nan'})
+		with open(chip_path,'w') as fp:
+			fp.write('chip\ttn\tfp\tfn\ttp\tiou1\n')
+			for c,(tn,fp_,fn,tp),v in zip(chips,counts,chip_ious):
+				fp.write(f"{c}\t{tn}\t{fp_}\t{fn}\t{tp}\t{v:.5f}\n")
+		print(f"Per-chip counts written to {chip_path}")
+
+	extra['checkpoint'] = checkpoint
 	log_results(log_path,results,extra)
 
 
@@ -444,4 +519,5 @@ if __name__ == '__main__':
 		sys.exit(0)
 
 	# RUN TEST
-	test(net,test_loader,aug,CUDA_DEV,n_classes,tag,checkpoint=os.path.basename(checkpoint_path))
+	chip_ids = load_chip_ids(args.test_set,len(dataset))
+	test(net,test_loader,aug,CUDA_DEV,n_classes,tag,checkpoint=os.path.basename(checkpoint_path),chip_ids=chip_ids)
