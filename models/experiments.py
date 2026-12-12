@@ -503,7 +503,9 @@ if __name__ == '__main__':
 	# D SWEEP: FIRST 2.5e-5..2.5e-4 (~2x STEPS UP TO A's 2.5e-4); EVERY VARIANT WAS BEST AT 2.5e-4, SO 5e-4 AND
 	# 1e-3 (B's TOP) WERE ADDED 2026-12-10 AND THE IDS RENUMBERED 2026-12-11 (CHECKPOINTS AND LOGS RENAMED TO MATCH)
 	FT_LRATES    = [2.5e-5,5e-5,1e-4,2.5e-4,5e-4,1e-3]
-	FT_LRATE     = None # fine_tune's choice: one lrate, or {variant: lrate}
+	# fine_tune (2026-12-12, all 24 finished): NO ENCODER OR VARIANT DIFFERENCE (p 0.33 / 0.64); COMMON CURVE STILL
+	# RISING AT 1e-3, BUT 5e-4 vs 1e-3 IS WITHIN NOISE (sd 0.0064) AND 3 OF 4 VARIANTS WERE BEST AT 5e-4
+	FT_LRATE     = 5e-4 # fine_tune's choice: one lrate, or {variant: lrate}
 
 	# B. SEED RUNS OF THE 4 VARIANTS CHOSEN FROM experiments_1 (results.EXP1_CHOSEN), COMMON lrate/decay
 	set_chosen_seed_experiments(lrate=2.5e-4,decay=0.01,n_seeds=30)
