@@ -6,8 +6,10 @@ Sen1Floods11 S2Hand chips are Sentinel-2 Level-1C, 13 bands, TOA reflectance x 1
 512x512 at 10 m; LabelHand is -1 (not valid) / 0 (not water) / 1 (water). Each
 chip is prepared to look like an S2DW chip:
 	1. keep B04,B03,B02,B08 (R,G,B,NIR -- the S2DW band order)
-	2. add --dn-offset (default 1000): S2DW stretched raw 2025 L2A DNs, which carry
-	   a +1000 offset; Sen1Floods11 (2016-2019 L1C) has none
+	2. add --dn-offset (default 0, as dataloader.build_cached_s1f11): S2DW stretched raw
+	   2025 L2A DNs, which carry a +1000 offset, and Sen1Floods11 (2016-2019 L1C) has none;
+	   adding 1000 to match squeezed the per-chip stretch and lowered zero-shot IoU, so it
+	   was dropped (2026-12-12)
 	3. clip each band at its 99th percentile over valid pixels, scale to 0-255
 	   (chip.py does this per Sentinel-2 scene; here it can only be per chip)
 	4. normalize with the mean/std the model was trained with (--mean-stdd: s2dw for
@@ -352,7 +354,7 @@ def parse_args():
 	parser.add_argument('--mean-stdd',default=None,choices=list(MEAN_STDD),
 		help="Input mean/std the model was trained with: s2dw (S2DW-trained or -pretrained), hand or weak "
 		"(trained from scratch on that Sen1Floods11 cache). Default: the 'mean_stdd' field of the -p row, else s2dw.")
-	parser.add_argument('--dn-offset',type=float,default=1000,help="Added to S2Hand DNs before the stretch (default 1000, see docstring).")
+	parser.add_argument('--dn-offset',type=float,default=0,help="Added to S2Hand DNs before the stretch (default 0, as the caches; see docstring).")
 	parser.add_argument('--out-dir',default='./s1f11_eval',help="Output directory for the .tsv files.")
 	parser.add_argument('--device',default=None,help="torch device (default: cuda if available, else cpu).")
 	args = parser.parse_args()

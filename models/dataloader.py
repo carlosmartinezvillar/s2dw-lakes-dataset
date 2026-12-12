@@ -14,9 +14,13 @@ import argparse
 MEAN = torch.tensor([123.305154,132.731427,131.599954,115.507302]).view(-1,1,1)
 STDD = torch.tensor([53.223368,51.529520,53.707588,55.610260]).view(-1,1,1)
 
-MEAN_S1F11_HAND = torch.tensor([181.2,202.1,206.6,186.6]).view(-1,1,1)
-STDD_S1F11_HAND = torch.tensor([34.4,27.3,26.5,40.6]).view(-1,1,1)
+# SEN1FLOODS11 STATS: MEAN/STD OVER THE LABELED PIXELS (MASK != S1F11_IGNORE) OF THE TRAINING CACHE,
+# BUILT WITH dn_offset=0 (2026-12-12). WITH THE OLD +1000 OFFSET THEY WERE
+# HAND [181.2,202.1,206.6,186.6] / [34.4,27.3,26.5,40.6]
+MEAN_S1F11_HAND = torch.tensor([141.2,173.5,180.3,168.6]).view(-1,1,1)
+STDD_S1F11_HAND = torch.tensor([49.6,38.4,37.2,51.4]).view(-1,1,1)
 
+# TODO: STILL FROM THE +1000 OFFSET WEAK CACHE -- RECOMPUTE FROM THE dn_offset=0 WEAK CACHE BEFORE TRAINING C
 MEAN_S1F11_WEAK = torch.tensor([174.3,194.7,200.0,180.3]).view(-1,1,1)
 STDD_S1F11_WEAK = torch.tensor([37.0,29.8,28.7,44.0]).view(-1,1,1)
 
@@ -117,16 +121,19 @@ def s1f11_chips(root,split,drop_events=('Bolivia',)):
 	return chips,(lambda c: f"{base}/S2Weak/{c}_S2Weak.tif"),(lambda c: f"{base}/S2IndexLabelWeak/{c}_S2IndexLabelWeak.tif")
 
 
-def build_cached_s1f11(s1f11_dir,cache_dir,split,dn_offset=1000,tile=256,drop_events=('Bolivia',)):
+def build_cached_s1f11(s1f11_dir,cache_dir,split,dn_offset=0,tile=256,drop_events=('Bolivia',)):
 	'''
 	Cache a Sen1Floods11 split in the S2DW .npy format. split is one of
 	train, valid, test, bolivia (S2Hand + LabelHand) or weak (S2Weak +
 	S2IndexLabelWeak, minus drop_events). Both image sets are L1C, 13 bands
 	B1..B8,B8A,B9..B12 (S2Hand int16 band-first, S2Weak uint16 pixel-interleaved);
 	both label sets are -1 no data, 0 land, 1 water.
-	Bands are prepared as: B04,B03,B02,B08 -> R,G,B,NIR +dn_offset (S2DW stretched 2025 L2A DNs,
-	which carry a +1000 offset).
-	clip at the per-chip 99th percentile of valid pixels and scale to 0-255. invalid pixels 0.
+	Bands are prepared as: B04,B03,B02,B08 -> R,G,B,NIR +dn_offset, clip at the per-chip 99th
+	percentile of valid pixels and scale to 0-255. invalid pixels 0.
+	dn_offset defaults to 0 (2026-12-12). S2DW stretched 2025 L2A DNs, which carry a +1000 offset,
+	and the caches were first built with dn_offset=1000 to match; but the per-chip cutoff on L1C
+	is low (~1,900 DN in R/G/B), so +1000 squeezed every chip into ~88-255 and an S2DW model's
+	zero-shot water IoU on hand valid dropped (0.378 without the offset, 0.296 with it).
 	Must match eval_sen1floods11.to_s2dw_bytes().
 	Each 512x512 chip becomes (512/tile)^2 tiles, row-major. Writes:
 		{cache_dir}/s1f11_{split}_bands.npy  uint8 [N,4,tile,tile]
