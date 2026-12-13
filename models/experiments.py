@@ -468,7 +468,7 @@ if __name__ == '__main__':
 	HAND_LRATE   = {'cnn-cnn cnn2 vit0': 1e-3,'cnn-vit cnn2 vit2': 1e-3,
 	                'vit-cnn cnn3 vit1': 2.5e-4,'vit-vit cnn3 vit1': 2.5e-4}
 	# weak_labeled (2026-12-10): NO ENCODER OR VARIANT DIFFERENCE (p 0.24 / 0.41); COMMON PEAK 1.43e-4.
-	WEAK_LRATE   = 1e-4
+	WEAK_LRATE   = 2.5e-4
 	# D SWEEP: FIRST 2.5e-5..2.5e-4 (~2x STEPS UP TO A's 2.5e-4); EVERY VARIANT WAS BEST AT 2.5e-4, SO 5e-4 AND
 	# 1e-3 (B's TOP) WERE ADDED 2026-12-10 AND THE IDS RENUMBERED 2026-12-11 (CHECKPOINTS AND LOGS RENAMED TO MATCH)
 	FT_LRATES    = [2.5e-5,5e-5,1e-4,2.5e-4,5e-4,1e-3]
