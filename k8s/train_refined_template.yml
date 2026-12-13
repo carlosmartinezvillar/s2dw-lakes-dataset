@@ -90,7 +90,7 @@ spec:
                 # - NVIDIA-A100-PCIE-40GB
                 - NVIDIA-A100-SXM4-80GB
                 
-              # CUDA FAILS (cuInit -> 919) ON node-1-3, node-1-4 AND node-2-2.sdsc.optiputer.net. THE MIZZOU
+              # CUDA FAILS (cuInit -> 919) ON node-1-3, node-1-4 AND node-2-2.sdsc.optiputer.net.
               - key: kubernetes.io/hostname
                 operator: In
                 values:

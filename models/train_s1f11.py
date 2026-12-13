@@ -7,16 +7,15 @@ built by dataloader.build_cached_s1f11(). A copy of train.py, with:
 	- pixels masked 127 in the caches become -1 (S1F11_IGNORE_INDEX) in the GPU
 	  transforms; the loss and the confusion matrix leave them out
 	- tiles with no labeled pixel are dropped (an all-ignored batch gives a NaN loss)
-	- optional initial weights (arm D: an S2DW checkpoint from train.py)
+	- optional initial weights, --init-checkpoint (arm D: an S2DW checkpoint from train.py);
+	  without it the model trains from scratch
 
 Hyperparameter rows (JSON lines, one run per line) take train.py's fields plus:
 	train_set        'hand' | 'weak'       cache to train on (s1f11_train / s1f11_weak)
 	mean_stdd        's2dw' | 'hand' | 'weak'  input normalization (dataloader.S1F11_MEAN_STDD).
-	                 From scratch it must equal train_set; with init_checkpoint it must be
+	                 From scratch it must equal train_set; with --init-checkpoint it must be
 	                 the normalization the initial model was trained with (s2dw for train.py
 	                 checkpoints). eval_sen1floods11.py reads the same field.
-	init_checkpoint  (optional) .pth.tar whose weights initialize the model (same
-	                 architecture). --init-checkpoint overrides it.
 	warmup_epochs    (optional, default 10 as in train.py) linear LR warmup length.
 	                 experiments.py sets hand 1500 epochs (150 warmup), weak 100 (10).
 The number of hand-labeled chips (k) is not a JSON hyperparameter: rows with 'k' or
@@ -25,8 +24,8 @@ train-and-validate loop (several k per run); select_tiles() already draws them.
 Example rows:
 	B: {"id": 100, ..., "train_set": "hand", "mean_stdd": "hand", "seed": 1}
 	C: {"id": 200, ..., "train_set": "weak", "mean_stdd": "weak", "seed": 1}
-	D: {"id": 300, ..., "train_set": "hand", "mean_stdd": "s2dw", "seed": 1,
-	    "init_checkpoint": "/model_pvc/experiments_1/best_007_e42.pth.tar"}
+	D: {"id": 300, ..., "train_set": "hand", "mean_stdd": "s2dw", "seed": 1}
+	   run with --init-checkpoint <pretrained best_XXX_eEE.pth.tar> (arm D: A run i for D run i)
 
 Usage (from models/; --data-dir holds the s1f11_* caches):
 	python3 train_s1f11.py --data-dir /cache --net-dir ./nets --log-dir ./logs \\
@@ -151,7 +150,7 @@ def parse_args():
 	optional.add_argument('--num-workers',required=False,type=int,default=2,
 		help='Sets num_workers for training and validation dataloaders.')
 	optional.add_argument('--init-checkpoint',required=False,default=None,
-		help="Initial weights (.pth.tar). Overrides the row's init_checkpoint.")
+		help="Initial weights (.pth.tar), e.g. an S2DW checkpoint for arm D. Default: train from scratch.")
 
 	# LOAD
 	args = parser.parse_args()
@@ -192,7 +191,7 @@ def save_checkpoint(path,model,optim,epoch,t_loss,v_loss,HP,best=False):
 					'v_loss': v_loss,
 					'mean_stdd': HP['mean_stdd'],
 					'train_set': HP['train_set'],
-					'init_checkpoint': HP['init_checkpoint'],
+					'init_checkpoint': os.path.basename(HP['init_checkpoint']) if HP['init_checkpoint'] else None,
 					'model_state_dict': raw_model.state_dict(),
 					'optim_state_dict': optim.state_dict()}
 	torch.save(checkpoint,save_path)
@@ -214,6 +213,7 @@ def load_initial_weights(net,path,mean_stdd):
 	assert ckpt_norm == mean_stdd, \
 		f"{path} was trained with mean_stdd '{ckpt_norm}' but this run normalizes with '{mean_stdd}'"
 	print(f"Initial weights: {path} (epoch {ckpt.get('epoch','?')}, normalization {ckpt_norm})")
+
 
 
 def set_seed(seed,cuda=True):
@@ -287,7 +287,7 @@ def load_hyperparameters(args):
 	HP = {**hp_list_indexed[args.id]}
 
 	# OPTIONAL FIELDS
-	HP['init_checkpoint'] = args.init_checkpoint or HP.get('init_checkpoint')
+	HP['init_checkpoint'] = args.init_checkpoint # NOT A ROW FIELD: None = FROM SCRATCH
 	HP['warmup_epochs']   = HP.get('warmup_epochs',10)
 
 	# TEMPLATE ROWS (experiments.py, WRITTEN BEFORE THE SELECTION THEY NEED) ARE NOT RUNS

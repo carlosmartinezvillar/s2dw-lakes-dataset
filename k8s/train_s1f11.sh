@@ -11,8 +11,8 @@
 #   train_set hand -> s1f11_train_*, weak -> s1f11_weak_*, plus s1f11_valid_* (model selection),
 #   each {bands,masks}.npy + ids.txt (dataloader.build_cached_s1f11).
 # Checkpoints go to /model_pvc/$RUN_NAME, logs (epochs_XXX.tsv, chips_XXX.txt, stdout) to
-# /log_pvc/$RUN_NAME, with a .done or .failed marker. A row's init_checkpoint (arm D) is read
-# where it is, e.g. /model_pvc/experiments_1_seeds/best_034_e57.pth.tar.
+# /log_pvc/$RUN_NAME, with a .done or .failed marker. Arm D rows (pretrain s2dw|refined) start from a
+# checkpoint read where it is, e.g. id 34 of fine_tune_seeds from /model_pvc/experiments_1_seeds/best_034_eEE.pth.tar.
 
 set -euo pipefail
 
@@ -51,18 +51,43 @@ STDOUT_LOG_PVC="${LOG_OUT_DIR}/model_${MODEL_ID_PADDED}_stdout.log"
 
 [ -f "$PARAMS_ABS" ] || { echo "error: no params file $PARAMS_ABS" >&2; exit 1; }
 
-# TRAINING CACHE FROM THE ROW'S train_set (train_s1f11.TRAIN_CACHE); VALIDATION IS ALWAYS s1f11_valid
-TRAIN_SET="$(python3 -c '
+# FROM THE ROW: train_set, pretrain (none = FROM SCRATCH) AND encoder-decoder
+read -r TRAIN_SET PRETRAIN ARCH <<< "$(python3 -c '
 import json,sys
 rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 row  = [r for r in rows if r["id"] == int(sys.argv[2])]
-print(row[0].get("train_set","") if row else "")
+if row: print(row[0].get("train_set",""), row[0].get("pretrain","none"), row[0]["encoder"] + "-" + row[0]["decoder"])
 ' "$PARAMS_ABS" "$((10#$MODEL_ID))")"
+
+# TRAINING CACHE FROM train_set (train_s1f11.TRAIN_CACHE); VALIDATION IS ALWAYS s1f11_valid
 case "$TRAIN_SET" in
   hand) TRAIN_CACHE="s1f11_train" ;;
   weak) TRAIN_CACHE="s1f11_weak" ;;
   *)    echo "error: id $MODEL_ID of $RUN_NAME.json has train_set '$TRAIN_SET' (want hand or weak, or the id is missing)" >&2; exit 1 ;;
 esac
+
+# ARM D: STARTING WEIGHTS FROM pretrain. *_seeds FILES: D RUN i STARTS FROM PRETRAINING RUN i.
+# fine_tune (LR SWEEP, ALL SEED 476): FROM THE SEED-476 RUN OF THE SAME encoder-decoder IN experiments_1_seeds.
+INIT_ARGS=()
+if [ "$PRETRAIN" != "none" ]; then
+  case "$PRETRAIN" in
+    s2dw)    INIT_RUN="experiments_1_seeds" ;;
+    refined) INIT_RUN="refined_seeds" ;;
+    *)       echo "error: id $MODEL_ID of $RUN_NAME.json has pretrain '$PRETRAIN' (want s2dw or refined)" >&2; exit 1 ;;
+  esac
+  INIT_ID="$MODEL_ID_PADDED"
+  if [ "$RUN_NAME" = "fine_tune" ]; then
+    case "$ARCH" in
+      cnn-cnn) INIT_ID=000 ;;
+      cnn-vit) INIT_ID=030 ;;
+      vit-cnn) INIT_ID=060 ;;
+      vit-vit) INIT_ID=090 ;;
+      *)       echo "error: no seed-476 run for $ARCH in experiments_1_seeds" >&2; exit 1 ;;
+    esac
+  fi
+  INIT_ARGS=(--init-checkpoint "$(ls "$MODEL_PVC/$INIT_RUN"/best_"$INIT_ID"_e*.pth.tar)")
+  echo "Initial weights: ${INIT_ARGS[1]}"
+fi
 
 mkdir -p "$MODEL_OUT_DIR" "$LOG_OUT_DIR"
 
@@ -158,9 +183,9 @@ trap 'exit 143' TERM INT
 
 # BACKGROUND + wait: BASH DEFERS TRAPS UNTIL A FOREGROUND COMMAND RETURNS, BUT
 # wait IS INTERRUPTED BY THEM. wait $! STILL RETURNS THE PIPEFAIL STATUS.
-# init_checkpoint (ARM D) COMES FROM THE ROW; train_s1f11.py CHECKS THAT THE FILE EXISTS.
 python3 -u train_s1f11.py \
   --data-dir "$DATA_DIR" \
+  "${INIT_ARGS[@]}" \
   --net-dir "$NET_DIR" \
   --log-dir "$LOG_DIR" \
   --num-workers "$WORKERS" \

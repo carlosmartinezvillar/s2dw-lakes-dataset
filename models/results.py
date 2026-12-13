@@ -37,7 +37,7 @@ from scipy import stats
 MIN_EPOCH = 10   # train.py saves best_* checkpoints only from this epoch on (end of LR warmup)
 EMA_ALPHA = 0.3  # smoothed IoU, to spot runs whose best epoch is a lucky spike
 HP_KEYS   = ('id','encoder','decoder','cnn_layers','vit_layers','init_chan','batch','lrate','decay','seed',
-	'train_set','mean_stdd','init_checkpoint')
+	'train_set','mean_stdd')
 CURVE_POINTS  = 300                           # grid on which a fitted curve's peak is searched
 EXP1_CHOSEN = ['cnn-cnn cnn2 vit0','cnn-vit cnn2 vit2','vit-cnn cnn3 vit1','vit-vit cnn3 vit1']
 
