@@ -3,7 +3,7 @@
 # Test many checkpoints of one run with test.py, on a local machine with a GPU and the checkpoints on
 # local disk (copying them to a cluster job would leave the GPU idle: ~245 MB x 120 checkpoints).
 #
-#   bash models/test_loop.sh -n <nets dir> -l <log dir> -p <params.json> [options]
+#   bash local_scripts/test_loop.sh -n <nets dir> -l <log dir> -p <params.json> [options]
 #
 # For every id of the params file (or --ids), takes that id's selected checkpoint in the nets dir --
 # best_{id:03}_e{epoch}.pth.tar with the highest epoch: train.py / train_s1f11.py keep only the selected
@@ -20,8 +20,8 @@
 #   --sets "..."          test sets, any of: s2dw s2dw_refined s1f11_hand s1f11_bolivia (default: all four)
 #                         s2dw = S2DW testing with Dynamic World labels, s2dw_refined = the same chips with the
 #                         refined labels (test.py --labels refined)
-#   --s2dw-cache DIR      testing_{bands,masks,refined}.npy        (default ~/Desktop/s2dw_cached)
-#   --s1f11-cache DIR     s1f11_{test,bolivia}_{bands,masks}.npy  (default ~/Desktop/s1f11_cached)
+#   --s2dw-cache DIR      testing_{bands,masks,refined}.npy        (needed for s2dw, s2dw_refined)
+#   --s1f11-cache DIR     s1f11_{test,bolivia}_{bands,masks}.npy  (needed for s1f11_hand, s1f11_bolivia)
 #   --gpu N               CUDA device (default 0)
 #   --workers N           test.py --num-workers (default 4)
 #   --force               rerun tests whose .tsv already exists (default: skip them, so an interrupted run resumes)
@@ -31,10 +31,12 @@
 # refuses: GPUValidationTransform uses the S2DW stats); those tests are skipped with a note.
 #
 # Examples:
-#   bash models/test_loop.sh -n ~/nets/experiments_1_seeds -l ~/Desktop/s2dw-logs/experiments_1_seeds \
-#        -p models/hparams/experiments_1_seeds.json --ids "0 30 60 90"     # seed 476 of each variant
-#   bash models/test_loop.sh -n ~/nets/refined_seeds -l ~/Desktop/s2dw-logs/refined_seeds \
-#        -p models/hparams/refined_seeds.json                               # A', all 120
+#   bash local_scripts/test_loop.sh -n ~/nets/experiments_1_seeds -l ~/Desktop/s2dw-logs/experiments_1_seeds \
+#        -p models/hparams/experiments_1_seeds.json --ids "0 30 60 90" \
+#        --s2dw-cache ~/Desktop/s2dw_cached --s1f11-cache ~/Desktop/s1f11_cached_nooffset   # seed 476 of each variant
+#   bash local_scripts/test_loop.sh -n ~/nets/refined_seeds -l ~/Desktop/s2dw-logs/refined_seeds \
+#        -p models/hparams/refined_seeds.json \
+#        --s2dw-cache ~/Desktop/s2dw_cached --s1f11-cache ~/Desktop/s1f11_cached_nooffset   # A', all 120
 
 set -uo pipefail
 
@@ -46,8 +48,8 @@ abs() { (cd "$(dirname "$1")" 2>/dev/null && echo "$(pwd -P)/$(basename "$1")") 
 ################################################################################
 NETS=""; LOGS=""; PARAMS=""; IDS=""
 SETS="s2dw s2dw_refined s1f11_hand s1f11_bolivia"
-S2DW_CACHE="$HOME/Desktop/s2dw_cached"
-S1F11_CACHE="$HOME/Desktop/s1f11_cached"
+S2DW_CACHE=""
+S1F11_CACHE=""
 GPU=0; WORKERS=4; FORCE=0
 PYTHON="${PYTHON:-python3}"
 
@@ -78,11 +80,13 @@ NETS="$(abs "$NETS")"; LOGS="$(abs "$LOGS")"; PARAMS="$(abs "$PARAMS")"
 if [[ "$PYTHON" == */* ]]; then
   PYTHON="$(cd "$(dirname "$PYTHON")" 2>/dev/null && echo "$(pwd)/$(basename "$PYTHON")")" || die "no interpreter $PYTHON"
 fi
-cd "$(dirname "${BASH_SOURCE[0]}")" || die "can't cd to models/"
-[ -f test.py ] || die "test.py not next to $0"
+cd "$(dirname "${BASH_SOURCE[0]}")/../models" || die "can't cd to models/"
+[ -f test.py ] || die "no test.py in $(pwd)"
 
 # TEST SETS -> (test.py --test-set, --labels, cache dir, cache files)
 for s in $SETS; do
+  [[ "$s" == s2dw* ]]  && [ -z "$S2DW_CACHE" ]  && die "test set $s needs --s2dw-cache"
+  [[ "$s" == s1f11* ]] && [ -z "$S1F11_CACHE" ] && die "test set $s needs --s1f11-cache"
   case "$s" in
     s2dw)          need="$S2DW_CACHE/testing_bands.npy $S2DW_CACHE/testing_masks.npy" ;;
     s2dw_refined)  need="$S2DW_CACHE/testing_bands.npy $S2DW_CACHE/testing_refined.npy" ;;
