@@ -6,6 +6,11 @@ Run:
 	python3 results.py --log-dir ~/Desktop/s2dw-logs/experiments_1 [--params hparams/experiments_1.json]
 		[--out <csv>] [--plot-dir ../figures] [--common-lr 3.5e-4]
 
+	python3 results.py --log-dir ~/Desktop/s2dw-logs/tests/experiments_1_seeds   (test_loop.sh outputs)
+
+A --log-dir with test_<id>_<set>.tsv files (written by local_scripts/test_loop.sh) gets collect_test_results instead:
+<log dir>/test_results.csv (one row per run and test set) and a table per test set.
+
 --params defaults to ./hparams/<log dir name>.json, with a trailing "_refined" dropped (k8s/train_refined.sh
 logs to <run>_refined). Writes <log dir>/results.csv by default. --plot-dir (matplotlib, imported on use)
 writes <run>_iou_grid.png, <run>_lr_curves.png and <run>_lr_decay.png. Parameter counts in the layer table need torch (.venv).
@@ -39,6 +44,7 @@ EMA_ALPHA = 0.3  # smoothed IoU, to spot runs whose best epoch is a lucky spike
 HP_KEYS   = ('id','encoder','decoder','cnn_layers','vit_layers','init_chan','batch','lrate','decay','seed',
 	'train_set','mean_stdd')
 CURVE_POINTS  = 300                           # grid on which a fitted curve's peak is searched
+TEST_SETS = ('s2dw','s2dw_refined','s1f11_hand','s1f11_bolivia')  # as in local_scripts/test_loop.sh
 EXP1_CHOSEN = ['cnn-cnn cnn2 vit0','cnn-vit cnn2 vit2','vit-cnn cnn3 vit1','vit-vit cnn3 vit1']
 
 ####################################################################################################
@@ -141,6 +147,65 @@ def collect_results(params,log_dir,out):
 	write_csv(results,out)
 	summarize(results)
 	print(f'\nWrote {len(results)} rows to {out}')
+	return results
+
+
+def water_chip_iou(path):
+	'''
+	Mean water IoU over the chips WITH labeled water (tp + fn > 0) of a chipiou_<id>_<set>.tsv: the same chips for
+	every run. test.py's chip_mean_iou1 also counts a dry chip as IoU 0 when the run predicts water on it, so its
+	chips vary by run. Returns (iou, number of chips), or (nan, 0) without the file.
+	'''
+	if not os.path.exists(path):
+		return math.nan,0
+	with open(path) as fp:
+		counts = [[int(r[k]) for k in ('tp','fp','fn')] for r in csv.DictReader(fp,delimiter='\t')]
+	ious = [tp/(tp+fp+fn) for tp,fp,fn in counts if tp + fn > 0]
+	return (statistics.fmean(ious) if ious else math.nan),len(ious)
+
+
+def collect_test_results(params,log_dir,out=None):
+	'''
+	Collects the outputs of local_scripts/test_loop.sh: test_<id>_<set>.tsv (pooled metrics) and chipiou_<id>_<set>.tsv
+	(per-chip counts) in log_dir. One dict per run and test set, in id order: the run's hyperparameters, test_set, the
+	columns of test_<id>_<set>.tsv, water_chip_iou1 and water_chips (from water_chip_iou). Test sets with no file at
+	all are taken as not run; runs missing from a tested set are printed. Writes the rows to out (csv) if given.
+	'''
+	with open(params) as fp:
+		hps = [json.loads(l) for l in fp if l.strip()]
+	keys = [k for k in HP_KEYS if any(k in hp for hp in hps)]
+
+	results = []
+	for s in TEST_SETS:
+		rows,missing,no_chips = [],[],[]
+		for hp in sorted(hps,key=lambda h: h['id']):
+			path = f"{log_dir}/test_{hp['id']:03}_{s}.tsv"
+			row  = None
+			if os.path.exists(path):
+				with open(path) as fp:
+					row = next(csv.DictReader(fp,delimiter='\t'),None)
+			if row is None:  # no file, or no row in it
+				missing.append(f"{hp['id']:03}")
+				continue
+
+			res = {k: hp.get(k) for k in keys}
+			res['test_set'] = s
+			for k,v in row.items():
+				res[k] = v if k == 'checkpoint' else float(v) if k.startswith('_') or k == 'chip_mean_iou1' else int(v)
+			res['water_chip_iou1'],res['water_chips'] = water_chip_iou(f"{log_dir}/chipiou_{hp['id']:03}_{s}.tsv")
+			if not res['water_chips']:
+				no_chips.append(f"{hp['id']:03}")
+			rows.append(res)
+
+		if rows and missing:
+			print(f"WARNING: {s}: no test result for {len(missing)} run(s): {', '.join(missing)}")
+		if no_chips:
+			print(f"WARNING: {s}: no per-chip IoU for {len(no_chips)} run(s): {', '.join(no_chips)}")
+		results += rows
+
+	if out and results:
+		write_csv(results,out)
+		print(f'Wrote {len(results)} rows to {out}')
 	return results
 
 
@@ -782,6 +847,37 @@ def print_seed_results(results,alpha=0.05):
 		print(f"{mark} {a:<18} | {len(v):>3} | {v.min():.4f} | {v.max():.4f} | {v.mean():.4f} | {sd:.4f} | {cmp}")
 
 
+def print_test_results(results):
+	'''
+	Rows from collect_test_results. Per test set, one line per variant and one over all runs: n, mean and sd (ddof=1)
+	of the pooled water IoU and of the per-chip one (chips with labeled water), mean pooled precision and recall.
+	'''
+	def mean_sd(rows,k):
+		v = [r[k] for r in rows if not math.isnan(r[k])]
+		if not v:
+			return f"{'-':>15}"
+		return f'{statistics.fmean(v):.4f} ± ' + (f'{statistics.stdev(v):.4f}' if len(v) > 1 else f"{'-':>6}")
+
+	def print_row(name,rows):
+		prec,rec = (statistics.fmean(r[k] for r in rows) for k in ('_ppv1','_tpr1'))
+		print(f"  {name:<18} | {len(rows):>3} | {mean_sd(rows,'_iou1')} | {mean_sd(rows,'water_chip_iou1')} "
+			  f"| {prec:.4f} | {rec:.4f}")
+
+	for s in TEST_SETS:
+		rows = [r for r in results if r['test_set'] == s]
+		if not rows:
+			continue
+		groups = {}
+		for r in rows:
+			groups.setdefault(arch_name(r),[]).append(r)
+		print(f"\nTEST SET {s}, water IoU, mean ± sd over runs (per chip: {max(r['water_chips'] for r in rows)} chips with labeled water)")
+		print(f"  {'variant':<18} | {'n':>3} | {'pooled':>15} | {'per chip':>15} | {'prec':>6} | {'recall':>6}")
+		for a in groups:
+			print_row(a,groups[a])
+		if len(groups) > 1:
+			print_row('all',rows)
+
+
 def print_run_grid(vious,lr_wd,names,variants=EXP1_CHOSEN):
 	'''
 	Validation water IoU of every run of a Sen1Floods11 lr sweep as variant x lrate (one decay, one seed; '-' =
@@ -1190,20 +1286,29 @@ def plot_lr_decay(results,out,n_bins=4,title=''):
 ####################################################################################################
 if __name__ == '__main__':
 	parser = argparse.ArgumentParser(description='Summarize per-run epoch logs and plot the learning-rate response.')
-	parser.add_argument('--log-dir',required=True,help='directory containing epochs_<id>.tsv files')
+	parser.add_argument('--log-dir',required=True,help='directory containing epochs_<id>.tsv files, or test_<id>_<set>.tsv files from test_loop.sh')
 	parser.add_argument('--params',help='hparams file (default: ./hparams/<log dir name>.json)')
 	parser.add_argument('--plot-dir',help='write <run>_iou_grid.png, <run>_lr_curves.png, <run>_wd_curves.png and <run>_lr_decay.png here (needs matplotlib)')
 	args = parser.parse_args()
 
 	log_dir = os.path.expanduser(args.log_dir).rstrip('/')
 	assert os.path.isdir(log_dir), f'No log dir at {log_dir}'
-	if not any(f.startswith('epochs_') and f.endswith('.tsv') for f in os.listdir(log_dir)):
+	run     = os.path.basename(log_dir)
+	params  = args.params or f"./hparams/{run.removesuffix('_refined')}.json"
+
+	# TEST LOGS (test_loop.sh) INSTEAD OF EPOCH LOGS
+	files = os.listdir(log_dir)
+	has_epochs = any(f.startswith('epochs_') and f.endswith('.tsv') for f in files)
+	if not has_epochs and any(re.fullmatch(r'test_\d+_\w+\.tsv',f) for f in files):
+		assert os.path.isfile(params), f'No params file at {params}; pass --params'
+		print_test_results(collect_test_results(params,log_dir,out=f'{log_dir}/test_results.csv'))
+		raise SystemExit
+
+	if not has_epochs:
 		subdirs = sorted(d for d in os.listdir(log_dir) if os.path.isdir(f'{log_dir}/{d}')
 			and any(f.startswith('epochs_') for f in os.listdir(f'{log_dir}/{d}')))
 		hint = f"; did you mean {', '.join(f'{log_dir}/{d}' for d in subdirs)}?" if subdirs else ''
 		raise SystemExit(f'No epochs_<id>.tsv files in {log_dir}{hint}')
-	run     = os.path.basename(log_dir)
-	params  = args.params or f"./hparams/{run.removesuffix('_refined')}.json"
 	assert os.path.isfile(params), f'No params file at {params}; pass --params'
 
 	results = load_runs(params,log_dir)
