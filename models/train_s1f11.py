@@ -18,9 +18,8 @@ Hyperparameter rows (JSON lines, one run per line) take train.py's fields plus:
 	                 checkpoints). eval_sen1floods11.py reads the same field.
 	warmup_epochs    (optional, default 10 as in train.py) linear LR warmup length.
 	                 experiments.py sets hand 1500 epochs (150 warmup), weak 100 (10).
-The number of hand-labeled chips (k) is not a JSON hyperparameter: rows with 'k' or
-'subset_seed' are rejected. Training on k-chip subsets is left to a separate
-train-and-validate loop (several k per run); select_tiles() already draws them.
+	k, subset_seed   (optional, arm E) train on k chips drawn by select_tiles(). An epoch is then
+	                 STEPS_PER_EPOCH batches whatever k is, so every k trains as long as B and D.
 Example rows:
 	B: {"id": 100, ..., "train_set": "hand", "mean_stdd": "hand", "seed": 1}
 	C: {"id": 200, ..., "train_set": "weak", "mean_stdd": "weak", "seed": 1}
@@ -56,6 +55,7 @@ MODEL_DIR = None
 IGNORE      = dataloader.S1F11_IGNORE_INDEX # -1: CLASS INDEX OF UNLABELED PIXELS AFTER THE GPU TRANSFORMS
 TRAIN_CACHE = {'hand': 's1f11_train', 'weak': 's1f11_weak'}
 VALID_CACHE = 's1f11_valid'
+STEPS_PER_EPOCH = 30 # OF ROWS WITH k: AS ALL HAND CHIPS (984 LABELED TILES // BATCH 32), I.E. AS B AND D
 
 
 ####################################################################################################
@@ -315,8 +315,7 @@ def load_hyperparameters(args):
 				f"From scratch, mean_stdd ({HP['mean_stdd']}) must match train_set ({HP['train_set']})"
 		assert 0 < HP['warmup_epochs'] < HP['epochs'], \
 			f"warmup_epochs ({HP['warmup_epochs']}) must be in (0, epochs={HP['epochs']})"
-		for key in ('k','subset_seed'): # CHIP SUBSETS ARE NOT SET PER ROW (SEE MODULE DOCSTRING)
-			assert key not in HP, f"'{key}' is not a JSON hyperparameter for train_s1f11.py; remove it from the row"
+		assert ('k' in HP) == ('subset_seed' in HP), "k and subset_seed go together (arm E)"
 
 	except AssertionError:
 		print(f"hparams file:  {args.params}")
@@ -595,8 +594,8 @@ if __name__ == "__main__":
 	tr_bands_np,tr_masks_np = dataloader.load_cached_split(args.data_dir,split=tr_cache)
 	va_bands_np,va_masks_np = dataloader.load_cached_split(args.data_dir,split=VALID_CACHE)
 
-	# Tiles to use: all chips, no all-ignored tiles. Subset VIEWS THE ARRAYS, NO COPY
-	tr_keep,tr_chips = select_tiles(args.data_dir,tr_cache,tr_masks_np)
+	# Tiles to use: all chips (or the row's k), no all-ignored tiles. Subset VIEWS THE ARRAYS, NO COPY
+	tr_keep,tr_chips = select_tiles(args.data_dir,tr_cache,tr_masks_np,HP.get('k'),HP.get('subset_seed'))
 	va_keep,_        = select_tiles(args.data_dir,VALID_CACHE,va_masks_np)
 	with open(f"{LOG_DIR}/chips_{HP['id']:03}.txt",'w') as fp:
 		fp.write('\n'.join(tr_chips))
@@ -606,11 +605,17 @@ if __name__ == "__main__":
 	assert len(tr_dataset) >= HP['batch'], \
 		f"{len(tr_dataset)} training tiles < batch {HP['batch']}: drop_last would leave no batches"
 
+	# ARM E: STEPS_PER_EPOCH BATCHES FROM RESHUFFLED PASSES OVER THE SUBSET (ON ALL CHIPS: SAME BATCHES AS shuffle=True)
+	tr_sampler = None
+	if 'k' in HP:
+		tr_sampler = torch.utils.data.RandomSampler(tr_dataset,num_samples=STEPS_PER_EPOCH*HP['batch'])
+
 	tr_dataloader = torch.utils.data.DataLoader(
 		tr_dataset,
 		batch_size=HP['batch'],
 		drop_last=True,
-		shuffle=True,
+		shuffle=tr_sampler is None,
+		sampler=tr_sampler,
 		num_workers=args.num_workers,
 		pin_memory=True,
 		prefetch_factor=6 if args.num_workers > 0 else None,

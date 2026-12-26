@@ -272,6 +272,25 @@ def set_finetune_seed_experiments(pretrain,name,lrate,decay=0.01,source='experim
 	return rows
 
 
+def set_label_curve_experiments(source,name,variant='vit-vit cnn3 vit1',ks=(25,50,125,200),n_seeds=10):
+	'''
+	Arm E: the runs of one variant of {source} (fine_tune_seeds.json: D, hand_labeled_seeds.json: B), first
+	n_seeds seeds, on k hand-labeled train chips. Everything else as in {source}, whose own runs are the
+	all-chips point (251 labeled). subset_seed = seed: D-type and B-type runs of one seed and k share their chips,
+	nested across k. init_id: the pretraining run D's run started from (ids don't match here; k8s/train_s1f11.sh).
+	Ids seed by seed, so a larger n_seeds only appends rows.
+	'''
+	src  = [r for r in read_hp_file(source) if r['variant'] == variant][:n_seeds]
+	assert len(src) == n_seeds, f"{len(src)} runs of {variant} in {source}, want {n_seeds}"
+	rows = []
+	for r in src:
+		init = {'init_id': r['id']} if 'pretrain' in r else {}
+		for k in ks:
+			rows.append({**r,'id': len(rows),'k': k,'subset_seed': r['seed'],**init})
+	write_hp_file(name,rows)
+	return rows
+
+
 def set_refined_experiments(arch_id,name='refined',source='experiments_1_seeds.json',template=False):
 	'''
 	Arm A': the rows of the S2DW sweep (source) that share the architecture of row arch_id,
@@ -458,7 +477,8 @@ if __name__ == '__main__':
 	#      fine_tune_refined_seeds  D': 4 variants x 30 seeds, run i from refined_seeds run i; NO SWEEP OF
 	#                               ITS OWN (AS A'): USES FT_LRATE, SO D' RUN i DIFFERS FROM D RUN i ONLY IN ITS
 	#                               STARTING WEIGHTS. ALL train_s1f11.py, k8s/train_s1f11.sh, EPOCHS AS B.
-	#   5. ARM E (k-CHIP SUBSETS OF THE HAND TRAIN SET): NOT WRITTEN, DEPENDS ON D's RESULTS.
+	#   5. fine_tune_k_seeds     ARM E: D ON k = 25,50,125,200 HAND TRAIN CHIPS, vit-vit, 10 SEEDS (ALL CHIPS = D)
+	#      hand_labeled_k_seeds  B ON THE SAME CHIPS (ALL CHIPS = B)
 	#
 	# FINE-TUNING ROWS DON'T NAME THEIR STARTING CHECKPOINT: IT IS PASSED AT LAUNCH (train_s1f11.py
 	#   --init-checkpoint)
@@ -491,3 +511,7 @@ if __name__ == '__main__':
 	set_s1f11_seed_experiments('weak','weak_labeled_seeds',WEAK_LRATE) # C
 	set_finetune_seed_experiments('s2dw','fine_tune_seeds',FT_LRATE)   # D, TEMPLATE UNTIL FT_LRATE IS SET
 	set_finetune_seed_experiments('refined','fine_tune_refined_seeds',FT_LRATE,source='refined_seeds.json') # D'
+
+	# ARM E, FROM THE FILES ABOVE
+	set_label_curve_experiments('fine_tune_seeds.json','fine_tune_k_seeds')
+	set_label_curve_experiments('hand_labeled_seeds.json','hand_labeled_k_seeds')

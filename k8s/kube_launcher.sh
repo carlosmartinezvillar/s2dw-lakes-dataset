@@ -31,6 +31,8 @@
 # D:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/fine_tune.json 0 23
 # D:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/fine_tune_seeds.json 0 119          (template until FT_LRATE is set)
 # D': ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/fine_tune_refined_seeds.json 0 119  (template until FT_LRATE is set)
+# E:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/fine_tune_k_seeds.json 0 39
+# E:  ./k8s/kube_launcher.sh train_s1f11 ./models/hparams/hand_labeled_k_seeds.json 0 39
 # Templates (experiments.py __main__) are not checked here: their jobs copy the caches and then fail in train_s1f11.py.
 #
 # FIELDS REWRITTEN PER JOB (found by YAML structure, no placeholder tokens needed)

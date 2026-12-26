@@ -51,12 +51,12 @@ STDOUT_LOG_PVC="${LOG_OUT_DIR}/model_${MODEL_ID_PADDED}_stdout.log"
 
 [ -f "$PARAMS_ABS" ] || { echo "error: no params file $PARAMS_ABS" >&2; exit 1; }
 
-# FROM THE ROW: train_set, pretrain (none = FROM SCRATCH) AND encoder-decoder
-read -r TRAIN_SET PRETRAIN ARCH <<< "$(python3 -c '
+# FROM THE ROW: train_set, pretrain (none = FROM SCRATCH), encoder-decoder AND init_id (ARM E, ELSE id)
+read -r TRAIN_SET PRETRAIN ARCH INIT_ID <<< "$(python3 -c '
 import json,sys
 rows = [json.loads(l) for l in open(sys.argv[1]) if l.strip()]
 row  = [r for r in rows if r["id"] == int(sys.argv[2])]
-if row: print(row[0].get("train_set",""), row[0].get("pretrain","none"), row[0]["encoder"] + "-" + row[0]["decoder"])
+if row: print(row[0].get("train_set",""), row[0].get("pretrain","none"), row[0]["encoder"] + "-" + row[0]["decoder"], "%03d" % row[0].get("init_id",row[0]["id"]))
 ' "$PARAMS_ABS" "$((10#$MODEL_ID))")"
 
 # TRAINING CACHE FROM train_set (train_s1f11.TRAIN_CACHE); VALIDATION IS ALWAYS s1f11_valid
@@ -66,7 +66,7 @@ case "$TRAIN_SET" in
   *)    echo "error: id $MODEL_ID of $RUN_NAME.json has train_set '$TRAIN_SET' (want hand or weak, or the id is missing)" >&2; exit 1 ;;
 esac
 
-# ARM D: STARTING WEIGHTS FROM pretrain. *_seeds FILES: D RUN i STARTS FROM PRETRAINING RUN i.
+# ARM D: STARTING WEIGHTS FROM pretrain. *_seeds FILES: D RUN i STARTS FROM PRETRAINING RUN i, E FROM RUN init_id.
 # fine_tune (LR SWEEP, ALL SEED 476): FROM THE SEED-476 RUN OF THE SAME encoder-decoder IN experiments_1_seeds.
 INIT_ARGS=()
 if [ "$PRETRAIN" != "none" ]; then
@@ -75,7 +75,6 @@ if [ "$PRETRAIN" != "none" ]; then
     refined) INIT_RUN="refined_seeds" ;;
     *)       echo "error: id $MODEL_ID of $RUN_NAME.json has pretrain '$PRETRAIN' (want s2dw or refined)" >&2; exit 1 ;;
   esac
-  INIT_ID="$MODEL_ID_PADDED"
   if [ "$RUN_NAME" = "fine_tune" ]; then
     case "$ARCH" in
       cnn-cnn) INIT_ID=000 ;;
