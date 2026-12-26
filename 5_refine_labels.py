@@ -231,6 +231,165 @@ def process_label(img,dw):
 	return out,stats
 
 ####################################################################################################
+# PLOTS: THE REFINEMENT STEP BY STEP, ONE ROW PER CHIP (matplotlib, imported on use)
+####################################################################################################
+# (SPLIT, CHIP ID, ROW NAME): THE ROWS OF figures/refine_labels_final.png
+PANEL_EXAMPLES = [
+	('validation','20250617T184941_20250617T190057_T10SEH_R113_36_15','bay shore, city'),
+	('validation','20250619T185831_20250619T190031_T10TFK_R113_14_27','bay, marsh islands'),
+	('validation','20250602T184919_20250602T190151_T10SEH_R113_38_20','harbour, boats'),
+	('validation','20250518T184931_20250518T190400_T10SEH_R113_31_15','bay, fields'),
+	('validation','20250617T184941_20250617T190057_T10SEH_R113_31_36','marsh'),
+	('training',  '20251230T182659_20251230T182946_T12TUL_R127_28_25','training: lake partly missed by DW'),
+	('validation','20250108T185751_20250108T185745_T10SEH_R113_27_31','muddy river'),
+]
+# COLUMN 5: (DW, NDWI, UNMIXED) AGREEMENT CLASSES 0-5
+AGREE = [('agree land (= DW)','#141414'),('agree water (= DW)','#5a5a5a'),
+	('agree land, DW water (both -> land)','#e8402a'),('agree water, DW land (both -> water)','#3fd0a0'),
+	('disagree: NDWI water, unmixing land','#f4e04d'),('disagree: NDWI land, unmixing water','#2f7fe0')]
+
+
+def _agreement(nd,um,dw):
+	'''Class 0-5 of AGREE per pixel: NDWI and unmixed agree (with DW or not) or disagree (which one says water).'''
+	m  = np.zeros(dw.shape,np.uint8)
+	ag = nd == um
+	m[ag & (nd == dw)] = nd[ag & (nd == dw)]
+	m[ag & (nd != dw) & (nd == LAND)]  = 2
+	m[ag & (nd != dw) & (nd == WATER)] = 3
+	m[~ag & (nd == WATER)] = 4
+	m[~ag & (nd == LAND)]  = 5
+	return m
+
+
+def _stretch(x):
+	'''2-98 percentile stretch to [0, 1] for display.'''
+	x = x.astype(np.float32)
+	lo,hi = np.percentile(x,2),np.percentile(x,98)
+	return np.clip((x-lo)/max(hi-lo,1e-6),0,1)
+
+
+def _plot_rows(examples,chip_dir,out_path,titles=True,legend=True,strip_colour='#f5a030'):
+	'''
+	One row per (split, chip id, name) in examples, six columns: false colour (NIR, R, G) | DW label |
+	NDWI mask (amber: water blocked by the connectivity check) | unmixed mask (strip_colour: strip edge;
+	cyan: outer edge of the reference ring) | agreement of the two masks (AGREE) | refined label.
+	Chips from {chip_dir}/{split}/<id>_{B0X,LBL}.tif. titles=False drops the figure title, the panel
+	titles and the row labels (name and chip id), and shortens the rows to fit; legend=False drops the
+	legend (the paper's caption describes the colours instead).
+	'''
+	import matplotlib
+	matplotlib.use('Agg')
+	import matplotlib.pyplot as plt
+	from matplotlib.colors import ListedColormap
+	from matplotlib.patches import Patch
+	from matplotlib.lines import Line2D
+
+	chip_dir = os.path.expanduser(chip_dir)
+	acmap    = ListedColormap([c for _,c in AGREE])
+	ndcmap   = ListedColormap(['#141414','#eeeeee','#f2a93b'])
+	ncol     = 6
+	bottom,top = 0.04*31.15,0.025*31.15   # LEGEND AND TITLE MARGINS (in) AND ROW HEIGHT OF THE 7-ROW FIGURE, 31.15 in TALL
+	row      = (31.15-bottom-top)/7
+	if not titles:   # NO FIGURE TITLE, NO PANEL TITLES: ROWS JUST TALLER THAN THE SQUARE PANELS, THIN MARGINS
+		bottom,top,row = 0.8,0.1,3.55
+	if not legend:
+		bottom = 0.1
+	height   = bottom + top + len(examples)*row
+	fig,axes = plt.subplots(len(examples),ncol,figsize=(3.4*ncol,height),squeeze=False)
+	for r,(split,cid,name) in enumerate(examples):
+		img = np.asarray(Image.open(f'{chip_dir}/{split}/{cid}_B0X.tif'))
+		dw  = (np.asarray(Image.open(f'{chip_dir}/{split}/{cid}_LBL.tif')) // 255).astype(np.uint8)
+		x   = img.astype(np.float32)
+		d_in,d_out = shoreline_distances(dw)
+
+		# THE THREE MASKS AND THE REFINED LABEL, AS IN process_label
+		nd,st   = ndwi_mask(x,dw)
+		blocked = np.zeros(dw.shape,bool)
+		if st['ndwi_status'] == 'ok':
+			blocked = (dw == LAND) & (ndwi(x) - st['ndwi_c'] > NDWI_OFFSET) & (nd == LAND)
+		w,l,su = ring_references(x,d_in,d_out)
+		strip  = np.maximum(d_in,d_out) <= R_BAND
+		um     = dw.copy() if w is None else np.where(strip,strip_unmixing(x,dw,w,l,strip),interior_unmixing(x,dw,w,l,strip))
+		out,_  = process_label(img,dw)
+		assert (out == rule(dw,um,nd)).all() and (out == (nd | (dw & um))).all()
+
+		# PANEL TITLES: WATER FRACTION AND CHANGES AGAINST DW
+		wat  = lambda m: f'water {100*m.mean():.1f}%'
+		far  = lambda m: (m == WATER) & (dw == LAND) & (d_out > R_BAND)
+		chg  = lambda m: f'{100*(m != dw).mean():.1f}% of DW changed, far land->water {100*far(m).mean():.2f}%'
+		ntxt = f"c = {st['ndwi_c']:.2f}, gap {st['ndwi_gap']:.2f}" if st['ndwi_status'] == 'ok' else f"DW kept ({st['ndwi_status']})"
+		utxt = f"sep {su['sep']:g}" if su['unmix_status'] == 'ok' else f"{su['unmix_status']} {su['sep']}: DW kept"
+		A    = _agreement(nd,um,dw)
+		panels = [
+			(np.stack([_stretch(img[...,3]),_stretch(img[...,0]),_stretch(img[...,1])],-1),'False colour (NIR, R, G)',None),
+			(dw,f'LBL (DW)\n{wat(dw)}','gray'),
+			(np.where(blocked,2,nd),f'NDWI - c > {NDWI_OFFSET:g} ({ntxt})\n{wat(nd)}\n{chg(nd)}\n'
+				f'amber: blocked by connectivity {100*blocked.mean():.2f}%',ndcmap),
+			(um,f'unmixed, ring medians ({utxt}), water where f >= {F_EDGE:g}\n{wat(um)}\n{chg(um)}','gray'),
+			(A,f'agreement, NDWI (col 3) vs unmixed (col 4)\ndisagree {100*(nd != um).mean():.1f}%\n'
+				f'both change DW: ->land {100*(A == 2).mean():.1f}%, ->water {100*(A == 3).mean():.1f}%',acmap),
+			(out,f'refined label (RLB)\n{wat(out)}\n{chg(out)}\n'
+				f'DW water->land {100*((dw == WATER) & (out == LAND)).mean():.1f}%, land->water {100*((dw == LAND) & (out == WATER)).mean():.1f}%','gray'),
+		]
+		for j,(im,title,cm) in enumerate(panels):
+			ax = axes[r,j]
+			if cm is None:
+				ax.imshow(im)
+			elif cm == 'gray':
+				ax.imshow(im,cmap='gray',vmin=0,vmax=1,interpolation='nearest')
+			else:
+				ax.imshow(im,cmap=cm,vmin=0,vmax=cm.N-1,interpolation='nearest')
+			if titles:
+				ax.set_title(title,fontsize=7.5)
+			ax.set_xticks([])
+			ax.set_yticks([])
+		sd,R,F = d_in-d_out,R_BAND+0.5,REF_FAR+0.5
+		axes[r,3].contour(sd,levels=[-R,R],colors=strip_colour,linewidths=0.6)
+		axes[r,3].contour(sd,levels=[-F,F],colors='#00e5ff',linewidths=0.6)
+		if titles:
+			axes[r,0].set_ylabel(f'{name}\n{cid}',fontsize=6)
+
+	handles  = [Line2D([],[],color=strip_colour,label=f"column 4: strip edge, {R_BAND} px from DW's shoreline"),
+		Line2D([],[],color='#00e5ff',label=f'column 4: ring outer edge, {REF_FAR} px (medians from {REF_NEAR}-{REF_FAR} px)'),
+		Patch(color='#f2a93b',label='column 3: NDWI water blocked by the connectivity check')]
+	handles += [Patch(color=c,label=f'column 5: {lab}') for lab,c in AGREE]
+	if legend:
+		fig.legend(handles=handles,loc='lower center',ncol=3,fontsize=8,frameon=False)
+	if titles:
+		fig.suptitle('refine_labels.py, final. Column 3: NDWI - c > 0.025, c = midpoint of the median NDWI of the top-quartile DW water and of all DW land; '
+			'DW land turns to water only if its 4-connected region comes within 7 px of DW water.\nColumn 4: 4-band unmixing against the median DW water and DW land 6-15 px '
+			"from DW's shoreline, water where f >= 0.7 (strip and interior alike). Column 6 (final rule): NDWI and unmixed agree -> their label; disagree -> DW water stays water, DW land follows NDWI (water = NDWI or (DW and unmixed)).",fontsize=9)
+	fig.tight_layout(rect=(0,bottom/height,1,1-top/height))
+	fig.savefig(out_path,dpi=110)
+	plt.close(fig)
+	print('wrote',out_path)
+
+
+def plot_panel_full(chip_dir='~/Desktop/s2dw_sorted',out_path='./figures/refine_labels_final.png'):
+	'''figures/refine_labels_final.png: the refinement step by step on the seven chips of PANEL_EXAMPLES.'''
+	_plot_rows(PANEL_EXAMPLES,chip_dir,out_path)
+
+
+# THE ROWS OF figures/refine_labels_panel.png (Fig. refine of temp/tex/igarss_draft_2*.tex), TOP TO BOTTOM:
+# ROWS 1 AND 6 OF refine_labels_final.png. THE FIGURE HAS NO ROW LABELS: THIS LIST IS THE RECORD OF WHICH CHIPS IT SHOWS.
+PANEL_ROWS = [
+	('validation','20250617T184941_20250617T190057_T10SEH_R113_36_15','bay shore, city'),
+	('training',  '20251230T182659_20251230T182946_T12TUL_R127_28_25','training: Great Salt Lake partly missed by DW'),
+]
+
+
+def plot_panel(chip_dir='~/Desktop/s2dw_sorted',out_path='./figures/refine_labels_panel.png',examples=PANEL_ROWS):
+	'''
+	The figure of plot_panel_full on the chips of PANEL_ROWS, for the paper: no figure title, panel titles,
+	row labels or legend (the caption in temp/tex/igarss_draft_2*.tex describes the colours), and the strip
+	edge in column 4 in magenta (amber in column 3 is the NDWI water blocked by the connectivity check).
+	Prints the chips, top to bottom.
+	'''
+	_plot_rows(examples,chip_dir,out_path,titles=False,legend=False,strip_colour='#e040fb')
+	for i,(split,cid,name) in enumerate(examples):
+		print(f'  row {i+1}: {split}/{cid} ({name})')
+
+####################################################################################################
 # MAIN
 ####################################################################################################
 def parse_args():

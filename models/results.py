@@ -16,6 +16,10 @@ Sen1Floods11 lr sweeps (rows with train_set: hand_labeled, weak_labeled, fine_tu
 fit_common_lr_curve (one quadratic in log10 lrate through all runs, per-variant offsets) and a loss table around
 its peak (lr_steps), then f_test_common_curve (does the curve differ by encoder or variant). Seed files (one lrate/decay pair) get print_sorted + print_seed_results.
 
+Test results over seeds (no CLI; run from models/): scores = load_test_scores('~/Desktop/s2dw-logs/tests'), then
+print_test_tables(scores) (per arm: variants x test sets, mean ± sd), print_best_variant_table(scores) (BEST_VARIANT:
+arms x test sets) and print_test_tables_max_mean(scores) (max and mean). Pooled and per-tile IoU, separate tables.
+
 Steps (each a function): load_runs -> write_csv -> summarize (status, best per architecture, top 10,
 print_averages, print_layer_comparison, print_lr_curves, print_lr_bins, repeats) -> plot_iou_grid, plot_lr_curves, plot_lr_decay.
 Statistics helpers: paired_t (paired t-test with p-value), additive_fit (overall + variant + pair effects and the
@@ -867,6 +871,104 @@ def summarize(results,sweep=''):
 	chosen = [a for a in EXP1_CHOSEN if a in names]
 	f_test_common_curve(vious[:,[names.index(a) for a in chosen]],lr_wd,chosen,sweep=sweep)
 	return choices
+
+
+####################################################################################################
+# TEST RESULTS OVER SEEDS: test.py's outputs, one folder per run (<tests dir>/<run>/test_<id>_<set>.tsv and
+# chipiou_<id>_<set>.tsv, from local_scripts/test_loop.sh)
+####################################################################################################
+TEST_ARMS = {'A': 'experiments_1_seeds',"A'": 'refined_seeds','B': 'hand_labeled_seeds','C': 'weak_labeled_seeds',
+	'D': 'fine_tune_seeds',"D'": 'fine_tune_refined_seeds'}
+TEST_SETS = {'s2dw': 'S2DW (DW)','s2dw_refined': 'S2DW (refined)','s1f11_hand': 'S1F11 test','s1f11_bolivia': 'Bolivia'}
+TEST_METRICS = {'pooled': 'pooled over all labeled pixels',
+	'tile': 'mean per Sen1Floods11 tile (S2DW: per chip) over the tiles (chips) with labeled water'}
+# NEVER SIGNIFICANTLY WORSE THAN THE BEST VARIANT ON ANY ARM'S VALIDATION SET, AND THE SMALLEST (13.1M)
+BEST_VARIANT = 'vit-vit cnn3 vit1'
+
+
+def tile_mean_iou(path):
+	'''
+	Mean water IoU over the units of a chipiou_<id>_<set>.tsv (Sen1Floods11: 512 px tiles; S2DW: 256 px chips)
+	that have labeled water. Units without labeled water are left out even where the model predicts water, so
+	every run is averaged over the same units (test.py's chip_mean_iou1 scores those as 0 if it predicts water).
+	'''
+	with open(path) as fp:
+		rows = [{k: int(r[k]) for k in ('fp','fn','tp')} for r in csv.DictReader(fp,delimiter='\t')]
+	ious = [r['tp'] / (r['tp'] + r['fp'] + r['fn']) for r in rows if r['tp'] + r['fn'] > 0]
+	return sum(ious) / len(ious)
+
+
+def load_test_scores(tests_dir,arms=TEST_ARMS,sets=TEST_SETS):
+	'''
+	Test water IoU of every run of every arm, {arm: {variant: {set: {'pooled': [...], 'tile': [...]}}}}, one value
+	per run (seed) in id order. 'pooled' is test.py's _iou1, 'tile' is tile_mean_iou. Variants (arch_name) come
+	from ./hparams/<run>.json. A set without a test_<id>_<set>.tsv is skipped (B and C have no S2DW tests:
+	test.py refuses their normalization there).
+	'''
+	tests_dir = os.path.expanduser(tests_dir)
+	scores = {}
+	for arm,run in arms.items():
+		with open(f'./hparams/{run}.json') as fp:
+			hps = [json.loads(l) for l in fp if l.strip()]
+		scores[arm] = {}
+		for hp in hps:
+			for s in sets:
+				path = f"{tests_dir}/{run}/test_{hp['id']:03}_{s}.tsv"
+				if not os.path.exists(path):
+					continue
+				with open(path) as fp:
+					pooled = float(next(csv.DictReader(fp,delimiter='\t'))['_iou1'])
+				cell = scores[arm].setdefault(arch_name(hp),{}).setdefault(s,{'pooled': [],'tile': []})
+				cell['pooled'].append(pooled)
+				cell['tile'].append(tile_mean_iou(f"{tests_dir}/{run}/chipiou_{hp['id']:03}_{s}.tsv"))
+	return scores
+
+
+def test_values(scores,arm,variant,s,metric):
+	return np.array(scores[arm].get(variant,{}).get(s,{}).get(metric,[]))
+
+
+def mean_sd(v):
+	return f'{v.mean():.4f} ± {v.std(ddof=1):.4f}' if len(v) else f"{'-':^15}"
+
+
+def max_mean(v):
+	return f'{v.max():.4f}   {v.mean():.4f}' if len(v) else f"{'-':^15}"
+
+
+def print_test_tables(scores,sets=TEST_SETS,variants=EXP1_CHOSEN,cell=mean_sd,subheader=''):
+	'''
+	One table per metric and arm: rows = variants, columns = test sets, cells = cell(the variant's test IoUs over
+	its seeds), by default mean ± sd (ddof=1). '-' = not tested.
+	'''
+	for metric,desc in TEST_METRICS.items():
+		print(f'\nTEST WATER IoU, {desc}')
+		for arm in scores:
+			print(f"\n  {'arm ' + arm:<19} | " + ' | '.join(f'{sets[s]:^15}' for s in sets))
+			if subheader:
+				print(f"  {'':<19} | " + ' | '.join(subheader for s in sets))
+			for v in variants:
+				print(f'  {v:<19} | ' + ' | '.join(cell(test_values(scores,arm,v,s,metric)) for s in sets))
+
+
+def print_best_variant_table(scores,variant=BEST_VARIANT,sets=TEST_SETS):
+	'''
+	print_test_tables for one variant (BEST_VARIANT), one table per metric: rows = arms, columns = test sets,
+	cells = mean ± sd over its seeds.
+	'''
+	for metric,desc in TEST_METRICS.items():
+		print(f'\nTEST WATER IoU, {variant}, {desc}; mean ± sd over seeds')
+		print(f"  {'arm':<5} | " + ' | '.join(f'{sets[s]:^15}' for s in sets))
+		for arm in scores:
+			print(f'  {arm:<5} | ' + ' | '.join(mean_sd(test_values(scores,arm,variant,s,metric)) for s in sets))
+
+
+def print_test_tables_max_mean(scores,sets=TEST_SETS,variants=EXP1_CHOSEN):
+	'''
+	print_test_tables with two columns per test set: the best (max) and the mean test IoU over the variant's
+	seeds. The max picks the best of ~30 runs on the test set itself, so it rewards spread, not a better model.
+	'''
+	print_test_tables(scores,sets,variants,cell=max_mean,subheader=f"{'max':>6}   {'mean':>6}")
 
 
 ####################################################################################################

@@ -1,5 +1,18 @@
 #!/bin/bash
 
+# A
+# bash local_scripts/test_loop.sh -n ~/s2dw_data/nets/experiments_1_seeds -l ~/s2dw_data/tests/experiments_1_seeds -p models/hparams/experiments_1_seeds.json --s2dw-cache ~/s2dw_data/s2dw_cached --s1f11-cache ~/s2dw_data/s1f11_cached
+# A'
+# bash local_scripts/test_loop.sh -n ~/s2dw_data/nets/refined_seeds -l ~/s2dw_data/tests/refined_seeds -p models/hparams/refined_seeds.json --s2dw-cache ~/s2dw_data/s2dw_cached --s1f11-cache ~/s2dw_data/s1f11_cached
+# B
+# bash local_scripts/test_loop.sh -n ~/s2dw_data/nets/hand_labeled_seeds -l ~/s2dw_data/tests/hand_labeled_seeds -p models/hparams/hand_labeled_seeds.json --sets "s1f11_hand s1f11_bolivia" --s1f11-cache ~/s2dw_data/s1f11_cached
+# C
+# bash local_scripts/test_loop.sh -n ~/s2dw_data/nets/weak_labeled_seeds -l ~/s2dw_data/tests/weak_labeled_seeds -p models/hparams/weak_labeled_seeds.json --sets "s1f11_hand s1f11_bolivia" --s1f11-cache ~/s2dw_data/s1f11_cached
+# D
+# bash local_scripts/test_loop.sh -n ~/s2dw_data/nets/fine_tune_seeds -l ~/s2dw_data/tests/fine_tune_seeds -p models/hparams/fine_tune_seeds.json --sets "s1f11_hand s1f11_bolivia" --s1f11-cache ~/s2dw_data/s1f11_cached
+# D'
+# bash local_scripts/test_loop.sh -n ~/s2dw_data/nets/fine_tune_refined_seeds -l ~/s2dw_data/tests/fine_tune_refined_seeds -p models/hparams/fine_tune_refined_seeds.json --sets "s1f11_hand s1f11_bolivia" --s1f11-cache ~/s2dw_data/s1f11_cached
+
 # Test many checkpoints of one run with test.py, on a local machine with a GPU and the checkpoints on
 # local disk (copying them to a cluster job would leave the GPU idle: ~245 MB x 120 checkpoints).
 #

@@ -1103,6 +1103,115 @@ def plot_window_intervals(chip_dir):
 	plt.savefig('./figures/window_revisit.png',dpi=300)
 	plt.close()
 
+
+################################################################################
+# LABEL EDGE: SHORELINE PROFILES AND IoU VS SHIFT (numbers from check_labels.py)
+################################################################################
+# (NAME, CACHE ('s2dw'|'s1f11'), SPLIT, COLOUR, LINE STYLE): COLOUR = LABEL SOURCE, SOLID = VALIDATION,
+# DASHED = TRAINING. THE WEAK SET HAS NO VALIDATION SPLIT.
+PROFILE_SETS = [
+	('S2DW training (DW labels)',     's2dw', 'training',  '#257de0','--'),
+	('S2DW validation (DW labels)',   's2dw', 'validation','#257de0','-'),
+	('S1F11 training (hand labels)',  's1f11','train',     '#f47230','--'),
+	('S1F11 validation (hand labels)','s1f11','valid',     '#f47230','-'),
+	('S1F11 training (weak labels)',  's1f11','weak',      '#00b894','--'),
+]
+# STYLE OF THE PAPER'S LABEL-EDGE FIGURES (NOT THE COURIER PRESET ABOVE)
+EDGE_RC = {'font.family':'DejaVu Sans','font.size':10,'axes.edgecolor':'#666666',
+	'xtick.color':'#666666','ytick.color':'#666666'}
+
+
+def plot_shoreline_profiles(s2dw_cache='~/Desktop/s2dw_cached',s1f11_cache='~/Desktop/s1f11_cached_nooffset',
+	out_path='./figures/offset_vs_f.png',label_sets=PROFILE_SETS):
+	'''
+	Shoreline profiles: pooled median water fraction f~ (two-endmember unmixing of all 4 bands against the
+	label's water and land 6-15 px from its shoreline) at each signed distance p to the label's shoreline
+	(+ = label water), one line per label set, a diamond where the profile crosses f~ = 0.5 (the edge
+	offset, also in the legend), IQR over pixels shaded for the validation sets only. S2DW: {split}_{bands,masks}.npy in s2dw_cache; Sen1Floods11:
+	s1f11_{split}_{bands,masks,ids}.npy in s1f11_cache, per 512 px tile. Numbers from
+	check_labels.offset_profile (needs scipy). Prints the units used and the offsets.
+	'''
+	from check_labels import offset_profile,s2dw_chips,s1f11_chips,DMAX
+
+	cache = {'s2dw':os.path.expanduser(s2dw_cache),'s1f11':os.path.expanduser(s1f11_cache)}
+	chips = {'s2dw':lambda split: s2dw_chips(cache['s2dw'],split),
+	         's1f11':lambda split: s1f11_chips(cache['s1f11'],(split,))}
+	res = {}
+	for name,src,split,_,_ in label_sets:
+		pos,med,iqr,off,used,seen = offset_profile(chips[src](split),{'4 bands':[0,1,2,3]})
+		res[name] = (med['4 bands'],iqr['4 bands'],off['4 bands'])
+		print(f"{name}: {used} of {seen} {'chips' if src == 's2dw' else 'tiles'}, offset {off['4 bands']:+.2f} px",flush=True)
+
+	INK2,GRID = '#666666','#e6e6e6'
+	sel = np.abs(pos) <= DMAX-0.5
+	with plt.rc_context(EDGE_RC):
+		fig,ax = plt.subplots(figsize=(10,5))
+		for name,_,split,col,ls in label_sets:
+			med,iqr,off = res[name]
+			if split in ('validation','valid'):   # IQR OF THE VALIDATION SETS ONLY: FIVE BANDS BLUR INTO GRAY
+				ax.fill_between(pos[sel],iqr[0][sel],iqr[1][sel],color=col,alpha=0.08,lw=0)
+			ax.plot(pos[sel],med[sel],color=col,lw=2,ls=ls,marker='o',ms=3.5,zorder=4,label=f'{name}, $p$ = {off:+.2f}')
+			ax.plot([off],[0.5],marker='D',ms=8,color=col,mec='white',mew=1.5,zorder=5)
+		ax.axvline(0,color=INK2,lw=1,ls=':')
+		ax.axhline(0.5,color=INK2,lw=0.8,ls=':')
+		ax.set_xticks(np.arange(-int(DMAX)+1,int(DMAX)))
+		ax.set_xlabel('signed distance to shoreline ($p$)')
+		ax.set_ylabel(r'$\tilde{f}$')
+		ax.set_ylim(-0.02,1.02)
+		ax.grid(color=GRID,lw=0.6)
+		ax.set_axisbelow(True)
+		ax.legend(frameon=False,fontsize=9,loc='lower right')
+		for side in ('top','right'):
+			ax.spines[side].set_visible(False)
+		fig.tight_layout()
+		fig.savefig(out_path,dpi=150)
+		plt.close(fig)
+	print(f'Wrote {out_path}')
+	return {name:r[2] for name,r in res.items()}
+
+
+def plot_iou_vs_shift(s2dw_cache='~/Desktop/s2dw_cached',s1f11_cache='~/Desktop/s1f11_cached_nooffset',
+	out_path='./figures/iou_vs_shift.png'):
+	'''
+	Edge-offset cost: water IoU of each label against itself with its shoreline shifted s px (Euclidean;
+	+ grows water, - shrinks it), mean per chip, for S2DW validation and training (DW labels) and
+	Sen1Floods11 validation and training (hand labels) and the weak set (weak labels), the sets of
+	check_labels.IOU_SHIFT_SETS ({split}_masks.npy in s2dw_cache, s1f11_{split}_masks.npy in s1f11_cache,
+	256 px chips). Numbers from check_labels.iou_vs_shift (needs scipy). Prints pooled and per-chip IoU.
+	'''
+	from check_labels import iou_vs_shift,IOU_SHIFT_SETS,SHIFTS
+
+	cache = {'s2dw':os.path.expanduser(s2dw_cache),'s1f11':os.path.expanduser(s1f11_cache)}
+	res = {}
+	for name,src,fname,ignore,_,_ in IOU_SHIFT_SETS:
+		res[name] = iou_vs_shift(np.load(f'{cache[src]}/{fname}',mmap_mode='r'),SHIFTS,ignore)
+		print(f'{name}\n  pooled   '+'  '.join(f'{v:.3f}' for v in res[name][0])+
+		      '\n  per chip '+'  '.join(f'{v:.3f}' for v in res[name][1]),flush=True)
+
+	INK2,GRID = '#666666','#e6e6e6'
+	with plt.rc_context(EDGE_RC):
+		fig,ax = plt.subplots(figsize=(10,5))
+		for name,_,_,_,col,ls in IOU_SHIFT_SETS:
+			ax.plot(SHIFTS,res[name][1],color=col,lw=2,ls=ls,marker='o',ms=4.5,label=f'{name}, mean per chip')
+		ax.axvline(0,color=INK2,lw=1,ls=':')
+		ticks = np.arange(int(np.floor(min(SHIFTS))),int(np.ceil(max(SHIFTS)))+1)
+		ax.set_xticks(ticks)
+		ax.set_xticklabels([f'{t:+d}' if t else '0' for t in ticks])
+		ax.set_xlabel('shoreline shift (pixels)')
+		ax.set_ylabel('Water IoU')
+		ax.set_ylim(0,1.02)
+		ax.grid(color=GRID,lw=0.6)
+		ax.set_axisbelow(True)
+		ax.legend(frameon=False,fontsize=9,loc='center right',bbox_to_anchor=(1.0,0.6))
+		for side in ('top','right'):
+			ax.spines[side].set_visible(False)
+		fig.tight_layout()
+		fig.savefig(out_path,dpi=150)
+		plt.close(fig)
+	print(f'Wrote {out_path}')
+	return res
+
+
 def parse_args():
 	parser = argparse.ArgumentParser()
 	parser.add_argument('--chip-dir',required=True,default=None,help='Dataset (chip) directory.')
